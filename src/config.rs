@@ -1,0 +1,118 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThemePref {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl ThemePref {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::System => "Theme: System",
+            Self::Light => "Theme: Light",
+            Self::Dark => "Theme: Dark",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::System => Self::Light,
+            Self::Light => Self::Dark,
+            Self::Dark => Self::System,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppConfig {
+    #[serde(default)]
+    pub nstool_path: Option<String>,
+    #[serde(default)]
+    pub keys_path: Option<String>,
+    #[serde(default)]
+    pub theme: ThemePref,
+}
+
+/// Returns the active config.json path:
+/// - Portable mode: `<exe_dir>/config.json` if it already exists next to the executable.
+/// - Otherwise standard OS config directory:
+///   - Linux:   `$XDG_CONFIG_HOME/nsp-unpacker/config.json` (`~/.config/nsp-unpacker/config.json`)
+///   - macOS:   `~/Library/Application Support/nsp-unpacker/config.json`
+///   - Windows: `%APPDATA%\nsp-unpacker\config.json`
+pub fn config_path() -> Option<PathBuf> {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let portable = dir.join("config.json");
+            if portable.is_file() {
+                return Some(portable);
+            }
+        }
+    }
+    dirs::config_dir().map(|dir| dir.join("nsp-unpacker").join("config.json"))
+}
+
+pub fn load_config() -> AppConfig {
+    config_path()
+        .map(|p| load_config_from(&p))
+        .unwrap_or_default()
+}
+
+pub fn load_config_from(path: &Path) -> AppConfig {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_config(config: &AppConfig) {
+    if let Some(path) = config_path() {
+        let _ = save_config_to(&path, config);
+    }
+}
+
+pub fn save_config_to(path: &Path, config: &AppConfig) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed to create config directory {}: {e}", parent.display()))?;
+    }
+    let json = serde_json::to_string_pretty(config)
+        .map_err(|e| format!("Failed to serialize config: {e}"))?;
+    fs::write(path, json).map_err(|e| format!("Failed to write {}: {e}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_config_roundtrip() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("nsp-unpacker").join("config.json");
+        let cfg = AppConfig {
+            nstool_path: Some("/usr/local/bin/nstool".to_string()),
+            keys_path: Some("/home/user/.switch/prod.keys".to_string()),
+            theme: ThemePref::Dark,
+        };
+        save_config_to(&path, &cfg).unwrap();
+        let loaded = load_config_from(&path);
+        assert_eq!(loaded, cfg);
+    }
+
+    #[test]
+    fn test_missing_or_invalid_config_returns_default() {
+        let tmp = tempfile::tempdir().unwrap();
+        let missing = tmp.path().join("missing.json");
+        assert_eq!(load_config_from(&missing), AppConfig::default());
+
+        let broken = tmp.path().join("broken.json");
+        fs::write(&broken, "{ not valid json").unwrap();
+        assert_eq!(load_config_from(&broken), AppConfig::default());
+    }
+}

@@ -1,19 +1,23 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use std::borrow::Cow;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::Duration;
 
 use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _, Theme, ThemeMode,
+    WindowExt as _,
     button::{Button, ButtonVariants as _},
+    dialog::{DialogDescription, DialogFooter},
+    h_flex,
     input::{Input, InputState, Textarea, TextareaState},
     label::Label,
     progress::Progress,
     scroll::{ScrollableElement as _, ScrollbarAxis},
-    ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _, Theme, ThemeMode,
-    WindowExt as _, h_flex, v_flex,
+    v_flex,
 };
 use gpui_kit::*;
 
@@ -25,6 +29,21 @@ use nsp_unpacker::extractor::{
 
 const OWN_LICENSE: &str = include_str!("../LICENSE");
 const NSTOOL_LICENSE: &str = include_str!("../licenses/NSTool-MIT.txt");
+const GEIST_LICENSE: &str = include_str!("../licenses/Geist-OFL.txt");
+
+const UI_FONT_FAMILY: &str = "Geist";
+const MONO_FONT_FAMILY: &str = "Geist Mono";
+
+fn load_embedded_fonts(cx: &App) {
+    let fonts = vec![
+        Cow::Borrowed(include_bytes!("../assets/fonts/Geist-Regular.ttf").as_slice()),
+        Cow::Borrowed(include_bytes!("../assets/fonts/Geist-Medium.ttf").as_slice()),
+        Cow::Borrowed(include_bytes!("../assets/fonts/Geist-SemiBold.ttf").as_slice()),
+        Cow::Borrowed(include_bytes!("../assets/fonts/Geist-Bold.ttf").as_slice()),
+        Cow::Borrowed(include_bytes!("../assets/fonts/GeistMono-Regular.ttf").as_slice()),
+    ];
+    let _ = cx.text_system().add_fonts(fonts);
+}
 
 enum WorkerMessage {
     Log(String),
@@ -51,12 +70,51 @@ struct UnpackerApp {
     current_file_text: String,
 }
 
+fn clickable_button(id: impl Into<ElementId>, disabled: bool) -> Button {
+    let btn = Button::new(id).disabled(disabled);
+    if disabled { btn } else { btn.cursor_pointer() }
+}
+
+fn open_notice_dialog(
+    window: &mut Window,
+    cx: &mut App,
+    title: impl Into<SharedString>,
+    description: impl Into<SharedString>,
+) {
+    let title: SharedString = title.into();
+    let description: SharedString = description.into();
+    window.open_dialog(cx, move |dialog, _, _| {
+        dialog
+            .title(title.clone())
+            .overlay(true)
+            .overlay_closable(true)
+            .close_button(false)
+            .child(DialogDescription::new().child(description.clone()))
+            .footer(
+                DialogFooter::new().child(
+                    clickable_button("notice-ok", false)
+                        .label("OK")
+                        .primary()
+                        .on_click(|_, window, cx| {
+                            window.close_dialog(cx);
+                        }),
+                ),
+            )
+    });
+}
+
 fn apply_theme_pref(pref: ThemePref, window: &mut Window, cx: &mut App) {
     match pref {
         ThemePref::System => Theme::sync_system_appearance(Some(window), cx),
         ThemePref::Light => Theme::change(ThemeMode::Light, Some(window), cx),
         ThemePref::Dark => Theme::change(ThemeMode::Dark, Some(window), cx),
     }
+    Theme::update(cx, |theme| {
+        theme.font_family = UI_FONT_FAMILY.into();
+        theme.mono_font_family = MONO_FONT_FAMILY.into();
+        let alpha = if theme.mode.is_dark() { 0.65 } else { 0.45 };
+        theme.colors.overlay = hsla(0.0, 0.0, 0.0, alpha);
+    });
 }
 
 impl UnpackerApp {
@@ -65,7 +123,7 @@ impl UnpackerApp {
         apply_theme_pref(saved.theme, window, cx);
         cx.observe_window_appearance(window, |this, window, cx| {
             if this.theme_pref == ThemePref::System {
-                Theme::sync_system_appearance(Some(window), cx);
+                apply_theme_pref(ThemePref::System, window, cx);
                 cx.notify();
             }
         })
@@ -177,11 +235,7 @@ impl UnpackerApp {
         .detach();
     }
 
-    fn push_nsp_paths(
-        &mut self,
-        paths: impl IntoIterator<Item = PathBuf>,
-        cx: &mut Context<Self>,
-    ) {
+    fn push_nsp_paths(&mut self, paths: impl IntoIterator<Item = PathBuf>, cx: &mut Context<Self>) {
         let mut changed = false;
         for path in paths {
             if !self.nsp_paths.contains(&path) {
@@ -230,8 +284,13 @@ impl UnpackerApp {
         window.open_dialog(cx, move |dialog, _, _| {
             let paste_for_ok = paste_state.clone();
             let app_for_ok = app.clone();
+            let paste_for_btn = paste_state.clone();
+            let app_for_btn = app.clone();
             dialog
                 .title("Paste NSP paths")
+                .overlay(true)
+                .overlay_closable(true)
+                .close_button(false)
                 .w(px(620.0))
                 .child(Textarea::new(&paste_state).h(px(200.0)))
                 .on_ok(move |_, _, cx| {
@@ -244,6 +303,31 @@ impl UnpackerApp {
                     }
                     true
                 })
+                .footer(
+                    DialogFooter::new()
+                        .child(
+                            clickable_button("paste-cancel", false)
+                                .label("Cancel")
+                                .on_click(|_, window, cx| {
+                                    window.close_dialog(cx);
+                                }),
+                        )
+                        .child(
+                            clickable_button("paste-ok", false)
+                                .label("Add")
+                                .primary()
+                                .on_click(move |_, window, cx| {
+                                    let raw = paste_for_btn.read(cx).value().to_string();
+                                    let parsed = parse_nsp_paths(&raw);
+                                    if let Some(app) = app_for_btn.upgrade() {
+                                        app.update(cx, |this, cx| {
+                                            this.push_nsp_paths(parsed, cx);
+                                        });
+                                    }
+                                    window.close_dialog(cx);
+                                }),
+                        ),
+                )
         });
     }
 
@@ -303,11 +387,12 @@ impl UnpackerApp {
 
         if tool_raw.trim().is_empty() || keys_raw.trim().is_empty() || output_raw.trim().is_empty()
         {
-            window.open_alert_dialog(cx, |alert, _, _| {
-                alert
-                    .title("Missing paths")
-                    .description("Choose NSTool, prod.keys, and an output folder.")
-            });
+            open_notice_dialog(
+                window,
+                cx,
+                "Missing paths",
+                "Choose NSTool, prod.keys, and an output folder.",
+            );
             return;
         }
 
@@ -384,16 +469,18 @@ impl UnpackerApp {
                                     WorkerMessage::Done(out_dir) => {
                                         app.running = false;
                                         app.indeterminate = false;
+                                        app.nsp_paths.clear();
                                         finished = true;
                                         let out_str = out_dir.display().to_string();
                                         app.append_log(&out_str, window, cx);
-                                        window.open_alert_dialog(cx, move |alert, _, _| {
-                                            alert
-                                                .title("Extraction complete")
-                                                .description(format!(
-                                                    "RomFS / ExeFS extraction complete.\n\n{out_str}"
-                                                ))
-                                        });
+                                        open_notice_dialog(
+                                            window,
+                                            cx,
+                                            "Extraction complete",
+                                            format!(
+                                                "RomFS / ExeFS extraction complete.\n\n{out_str}"
+                                            ),
+                                        );
                                     }
                                     WorkerMessage::Error(detail) => {
                                         app.running = false;
@@ -405,10 +492,12 @@ impl UnpackerApp {
                                         };
                                         finished = true;
                                         app.append_log(&detail, window, cx);
-                                        let msg = detail.clone();
-                                        window.open_alert_dialog(cx, move |alert, _, _| {
-                                            alert.title("Extraction stopped").description(msg.clone())
-                                        });
+                                        open_notice_dialog(
+                                            window,
+                                            cx,
+                                            "Extraction stopped",
+                                            detail,
+                                        );
                                     }
                                 }
                             }
@@ -457,16 +546,34 @@ impl UnpackerApp {
             This application provides a GUI and automation around the separate NSTool executable.\n\
             No endorsement by the NSTool author is implied.\n\n\
             --- NSP Unpacker license ---\n\n\
-            {OWN_LICENSE}\n\n\
+            {}\n\n\
             --- NSTool-MIT.txt ---\n\n\
-            {NSTOOL_LICENSE}"
+            {}\n\n\
+            --- Geist-OFL.txt ---\n\n\
+            {}",
+            OWN_LICENSE.trim(),
+            NSTOOL_LICENSE.trim(),
+            GEIST_LICENSE.trim(),
         );
         let credits_state = cx.new(|cx| TextareaState::new(window, cx).default_value(credits_body));
         window.open_dialog(cx, move |dialog, _, _| {
             dialog
                 .title("Credits & licenses")
+                .overlay(true)
+                .overlay_closable(true)
+                .close_button(false)
                 .w(px(640.0))
                 .child(Textarea::new(&credits_state).readonly(true).h(px(360.0)))
+                .footer(
+                    DialogFooter::new().child(
+                        clickable_button("credits-close", false)
+                            .label("Close")
+                            .primary()
+                            .on_click(|_, window, cx| {
+                                window.close_dialog(cx);
+                            }),
+                    ),
+                )
         });
     }
 }
@@ -519,7 +626,7 @@ impl Render for UnpackerApp {
                             ),
                     )
                     .child(
-                        Button::new("theme-toggle")
+                        clickable_button("theme-toggle", false)
                             .label(theme_label)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.toggle_theme(window, cx);
@@ -546,9 +653,8 @@ impl Render for UnpackerApp {
                                     .child(Input::new(&self.tool_input).disabled(running)),
                             )
                             .child(
-                                Button::new("browse-tool")
+                                clickable_button("browse-tool", running)
                                     .label("Browse…")
-                                    .disabled(running)
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.browse_path(
                                             tool_entity.clone(),
@@ -576,9 +682,8 @@ impl Render for UnpackerApp {
                                     .child(Input::new(&self.keys_input).disabled(running)),
                             )
                             .child(
-                                Button::new("browse-keys")
+                                clickable_button("browse-keys", running)
                                     .label("Browse…")
-                                    .disabled(running)
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.browse_path(
                                             keys_entity.clone(),
@@ -606,9 +711,8 @@ impl Render for UnpackerApp {
                                     .child(Input::new(&self.output_input).disabled(running)),
                             )
                             .child(
-                                Button::new("browse-output")
+                                clickable_button("browse-output", running)
                                     .label("Browse…")
-                                    .disabled(running)
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.browse_path(
                                             output_entity.clone(),
@@ -660,6 +764,7 @@ impl Render for UnpackerApp {
                         let is_last = idx + 1 == count;
 
                         let mut row = h_flex()
+                            .id(("nsp-row", idx))
                             .w_full()
                             .px_2p5()
                             .py_1()
@@ -675,19 +780,24 @@ impl Render for UnpackerApp {
                                 v_flex()
                                     .flex_1()
                                     .min_w_0()
-                                    .child(Label::new(file_name).text_xs().font_medium())
+                                    .child(
+                                        Label::new(file_name)
+                                            .id(("nsp-name", idx))
+                                            .text_xs()
+                                            .font_medium(),
+                                    )
                                     .child(
                                         Label::new(parent_dir)
+                                            .id(("nsp-dir", idx))
                                             .text_size(px(11.0))
                                             .text_color(muted),
                                     ),
                             )
                             .child(
-                                Button::new(("remove-nsp", idx))
+                                clickable_button(("remove-nsp", idx), running)
                                     .label("×")
                                     .ghost()
                                     .xsmall()
-                                    .disabled(running)
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.remove_nsp_path(idx, cx);
                                     })),
@@ -732,47 +842,45 @@ impl Render for UnpackerApp {
                         h_flex()
                             .gap_2()
                             .child(
-                                Button::new("add-nsps")
+                                clickable_button("add-nsps", running)
                                     .label("Add NSP files…")
-                                    .disabled(running)
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.add_nsp_files(window, cx);
                                     })),
                             )
                             .child(
-                                Button::new("paste-paths")
+                                clickable_button("paste-paths", running)
                                     .label("Paste paths…")
-                                    .disabled(running)
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.open_paste_dialog(window, cx);
                                     })),
                             )
                             .child(
-                                Button::new("clear-list")
-                                    .label("Clear list")
-                                    .disabled(running || self.nsp_paths.is_empty())
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.clear_paths(cx);
-                                    })),
+                                clickable_button(
+                                    "clear-list",
+                                    running || self.nsp_paths.is_empty(),
+                                )
+                                .label("Clear list")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.clear_paths(cx);
+                                })),
                             ),
                     )
                     .child(
                         h_flex()
                             .gap_2()
                             .child(
-                                Button::new("cancel-btn")
+                                clickable_button("cancel-btn", !running)
                                     .label("Cancel")
                                     .danger()
-                                    .disabled(!running)
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.cancel_extraction(cx);
                                     })),
                             )
                             .child(
-                                Button::new("extract-btn")
+                                clickable_button("extract-btn", running)
                                     .label("Extract")
                                     .primary()
-                                    .disabled(running)
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.start_extraction(window, cx);
                                     })),
@@ -818,6 +926,7 @@ impl Render for UnpackerApp {
                     .child(
                         div().flex_1().min_h_0().child(
                             Textarea::new(&self.log_input)
+                                .font_family(MONO_FONT_FAMILY)
                                 .small()
                                 .readonly(true)
                                 .h_full(),
@@ -842,7 +951,7 @@ impl Render for UnpackerApp {
                             .items_center()
                             .child(Label::new(NSTOOL_CREDIT).text_xs().text_color(muted))
                             .child(
-                                Button::new("credits-btn")
+                                clickable_button("credits-btn", false)
                                     .label("Credits & licenses")
                                     .ghost()
                                     .on_click(cx.listener(|this, _, window, cx| {
@@ -864,6 +973,7 @@ fn main() {
         .with_assets(gpui_kit::assets::Assets)
         .run(|cx| {
             gpui_kit::init(cx);
+            load_embedded_fonts(cx);
 
             let bounds = Bounds::centered(None, size(px(840.0), px(760.0)), cx);
             gpui_kit::open_window(

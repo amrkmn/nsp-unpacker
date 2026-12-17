@@ -8,6 +8,10 @@ on:
 permissions:
   contents: write
 
+env:
+  CARGO_INCREMENTAL: 0
+  CARGO_TERM_COLOR: always
+
 jobs:
   build:
     name: Build (${{ matrix.target }})
@@ -36,7 +40,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y \
+          sudo apt-get install -y --no-install-recommends \
             pkg-config \
             libxkbcommon-dev \
             libxkbcommon-x11-dev \
@@ -50,16 +54,21 @@ jobs:
             libfreetype-dev \
             libssl-dev \
             clang \
+            mold \
             cmake
+          echo "RUSTFLAGS=-C linker=clang -C link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "nsp-unpacker"
+          cache-on-failure: true
 
       - name: Run unit tests
-        run: cargo test --lib
+        run: cargo test --lib --release
 
       - name: Build release binary
         run: cargo build --release
@@ -72,7 +81,7 @@ jobs:
           mkdir -p "dist/${name}/licenses"
           cp "target/release/${{ matrix.bin }}" "dist/${name}/"
           cp LICENSE "dist/${name}/"
-          cp licenses/NSTool-MIT.txt "dist/${name}/licenses/"
+          cp licenses/* "dist/${name}/licenses/"
           tar -C dist -czf "dist/${name}.tar.gz" "${name}"
 
       - name: Package archive (Windows)
@@ -83,7 +92,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path "dist/$name/licenses" | Out-Null
           Copy-Item "target/release/${{ matrix.bin }}" "dist/$name/"
           Copy-Item "LICENSE" "dist/$name/"
-          Copy-Item "licenses/NSTool-MIT.txt" "dist/$name/licenses/"
+          Copy-Item "licenses/*" "dist/$name/licenses/"
           Compress-Archive -Path "dist/$name" -DestinationPath "dist/$name.zip"
 
       - name: Upload packaged archive

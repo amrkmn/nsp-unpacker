@@ -6,6 +6,14 @@ on:
   pull_request:
   workflow_dispatch:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_INCREMENTAL: 0
+  CARGO_TERM_COLOR: always
+
 jobs:
   build:
     name: ${{ matrix.os }}
@@ -31,7 +39,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y \
+          sudo apt-get install -y --no-install-recommends \
             pkg-config \
             libxkbcommon-dev \
             libxkbcommon-x11-dev \
@@ -45,16 +53,21 @@ jobs:
             libfreetype-dev \
             libssl-dev \
             clang \
+            mold \
             cmake
+          echo "RUSTFLAGS=-C linker=clang -C link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "nsp-unpacker"
+          cache-on-failure: true
 
       - name: Run unit tests
-        run: cargo test --lib
+        run: cargo test --lib --release
 
       - name: Build release binary
         run: cargo build --release

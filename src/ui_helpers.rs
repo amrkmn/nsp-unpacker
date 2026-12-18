@@ -404,7 +404,6 @@ pub fn app_icon_asset(logical_px: f32, scale_factor: f32) -> SharedString {
 
 // Crisp monochrome vector icons rendered natively by GPUI's `svg()` element
 // at exact physical device pixels (zero bitmap downscale aliasing).
-pub const ICON_THEME: &str = "app-icons/theme.svg";
 pub const ICON_PLUS: &str = "app-icons/plus.svg";
 pub const ICON_CLIPBOARD: &str = "app-icons/clipboard.svg";
 pub const ICON_FILE: &str = "app-icons/file.svg";
@@ -440,9 +439,6 @@ impl AssetSource for AppAssets {
             }
         }
         let svg_bytes: Option<&'static [u8]> = match path {
-            ICON_THEME => Some(
-                br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 3v18"/><path d="M12 3a9 9 0 0 1 0 18z" fill="currentColor"/></svg>"##,
-            ),
             ICON_PLUS => Some(
                 br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>"##,
             ),

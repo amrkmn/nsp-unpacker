@@ -1,13 +1,11 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ThemePref {
-    #[default]
-    System,
     Light,
     Dark,
 }
@@ -15,19 +13,29 @@ pub enum ThemePref {
 impl ThemePref {
     pub fn label(self) -> &'static str {
         match self {
-            Self::System => "Theme: System",
             Self::Light => "Theme: Light",
             Self::Dark => "Theme: Dark",
         }
     }
 
-    pub fn next(self) -> Self {
+    pub fn toggle(self) -> Self {
         match self {
-            Self::System => Self::Light,
             Self::Light => Self::Dark,
-            Self::Dark => Self::System,
+            Self::Dark => Self::Light,
         }
     }
+}
+
+fn deserialize_theme_pref<'de, D>(deserializer: D) -> Result<Option<ThemePref>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let raw: Option<String> = Option::deserialize(deserializer)?;
+    Ok(match raw.as_deref() {
+        Some("light") => Some(ThemePref::Light),
+        Some("dark") => Some(ThemePref::Dark),
+        _ => None,
+    })
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -36,8 +44,12 @@ pub struct AppConfig {
     pub nstool_path: Option<String>,
     #[serde(default)]
     pub keys_path: Option<String>,
-    #[serde(default)]
-    pub theme: ThemePref,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_theme_pref"
+    )]
+    pub theme: Option<ThemePref>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_output: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -102,13 +114,27 @@ mod tests {
         let cfg = AppConfig {
             nstool_path: Some("/usr/local/bin/nstool".to_string()),
             keys_path: Some("/home/user/.switch/prod.keys".to_string()),
-            theme: ThemePref::Dark,
+            theme: Some(ThemePref::Dark),
             last_output: Some("/home/user/Games/Out".to_string()),
             last_inputs: vec!["/home/user/Games/base.nsp".to_string()],
         };
         save_config_to(&path, &cfg).unwrap();
         let loaded = load_config_from(&path);
         assert_eq!(loaded, cfg);
+    }
+
+    #[test]
+    fn test_legacy_system_theme_falls_back_to_none() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.json");
+        fs::write(
+            &path,
+            r#"{"nstool_path": "/usr/local/bin/nstool", "theme": "system"}"#,
+        )
+        .unwrap();
+        let loaded = load_config_from(&path);
+        assert_eq!(loaded.nstool_path.as_deref(), Some("/usr/local/bin/nstool"));
+        assert_eq!(loaded.theme, None);
     }
 
     #[test]

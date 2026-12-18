@@ -11,7 +11,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, StyledExt as _, Theme, ThemeMode, TitleBar, WindowExt as _,
+    ActiveTheme as _, Disableable as _, Icon, IconName, StyledExt as _, Theme, ThemeMode, TitleBar,
+    WindowExt as _,
     button::{Button, ButtonVariants as _},
     dialog::{DialogDescription, DialogFooter},
     h_flex,
@@ -33,7 +34,7 @@ use nsp_unpacker::extractor::{
 use ui_helpers::{
     AppAssets, ICON_ALERT, ICON_ARROW_RIGHT, ICON_CHECK, ICON_CHECK_CIRCLE, ICON_CIRCLE,
     ICON_CLIPBOARD, ICON_COPY, ICON_DOWNLOAD, ICON_FILE, ICON_FOLDER, ICON_INFO, ICON_LOADER,
-    ICON_MINUS_CIRCLE, ICON_PLUS, ICON_THEME, ICON_X, ICON_X_CIRCLE, NspEntryMeta, NspKind,
+    ICON_MINUS_CIRCLE, ICON_PLUS, ICON_X, ICON_X_CIRCLE, NspEntryMeta, NspKind,
     UiPalette, analyze_nsp_entries, app_icon_asset, format_bytes, format_display_dir,
     format_duration_secs, icon_svg, open_in_file_manager, wrappable_path,
 };
@@ -216,7 +217,6 @@ fn open_notice_dialog(
 
 fn apply_theme_pref(pref: ThemePref, window: &mut Window, cx: &mut App) {
     match pref {
-        ThemePref::System => Theme::sync_system_appearance(Some(window), cx),
         ThemePref::Light => Theme::change(ThemeMode::Light, Some(window), cx),
         ThemePref::Dark => Theme::change(ThemeMode::Dark, Some(window), cx),
     }
@@ -361,14 +361,14 @@ fn discover_output_items(out_dir: &Path) -> Vec<OutputItem> {
 impl UnpackerApp {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let saved = load_config();
-        apply_theme_pref(saved.theme, window, cx);
-        cx.observe_window_appearance(window, |this, window, cx| {
-            if this.theme_pref == ThemePref::System {
-                apply_theme_pref(ThemePref::System, window, cx);
-                cx.notify();
+        let initial_theme = saved.theme.unwrap_or_else(|| {
+            if ThemeMode::from(window.appearance()).is_dark() {
+                ThemePref::Dark
+            } else {
+                ThemePref::Light
             }
-        })
-        .detach();
+        });
+        apply_theme_pref(initial_theme, window, cx);
 
         let saved_tool = saved
             .nstool_path
@@ -443,7 +443,7 @@ impl UnpackerApp {
             log_input,
             log_buffer: String::new(),
             log_copied: false,
-            theme_pref: saved.theme,
+            theme_pref: initial_theme,
             running: false,
             cancelled: Arc::new(AtomicBool::new(false)),
             indeterminate: false,
@@ -474,7 +474,7 @@ impl UnpackerApp {
         save_config(&AppConfig {
             nstool_path: (!tool.is_empty()).then_some(tool),
             keys_path: (!keys.is_empty()).then_some(keys),
-            theme: self.theme_pref,
+            theme: Some(self.theme_pref),
             last_output,
             last_inputs,
         });
@@ -1058,7 +1058,7 @@ impl UnpackerApp {
     }
 
     fn toggle_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.theme_pref = self.theme_pref.next();
+        self.theme_pref = self.theme_pref.toggle();
         apply_theme_pref(self.theme_pref, window, cx);
         self.persist_config(cx);
         cx.notify();
@@ -2885,7 +2885,11 @@ impl Render for UnpackerApp {
                                             .child(APP_NAME),
                                     ),
                             )
-                            .child(
+                            .child({
+                                let (theme_icon, next_label) = match self.theme_pref {
+                                    ThemePref::Light => (IconName::Moon, "Switch to Dark theme"),
+                                    ThemePref::Dark => (IconName::Sun, "Switch to Light theme"),
+                                };
                                 div()
                                     .id("theme-toggle-icon")
                                     .size(px(30.0))
@@ -2895,11 +2899,22 @@ impl Render for UnpackerApp {
                                     .justify_center()
                                     .cursor_pointer()
                                     .hover(|s| s.bg(pal.btn_hover))
+                                    .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                                        window.prevent_default();
+                                        cx.stop_propagation();
+                                    })
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.toggle_theme(window, cx);
                                     }))
-                                    .child(icon_svg(ICON_THEME, 16.0, pal.text_secondary)),
-                            ),
+                                    .tooltip(move |window, cx| {
+                                        Tooltip::new(next_label).build(window, cx)
+                                    })
+                                    .child(
+                                        Icon::new(theme_icon)
+                                            .size(px(16.0))
+                                            .text_color(pal.text_secondary),
+                                    )
+                            }),
                     ),
             )
             .child(

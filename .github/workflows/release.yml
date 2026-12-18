@@ -36,27 +36,28 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Linux dependencies
+      - name: Cache and install Linux dependencies
         if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            pkg-config \
-            libxkbcommon-dev \
-            libxkbcommon-x11-dev \
-            libxcb1-dev \
-            libxcb-render0-dev \
-            libxcb-shape0-dev \
-            libxcb-xfixes0-dev \
-            libwayland-dev \
-            libvulkan-dev \
-            libfontconfig1-dev \
-            libfreetype-dev \
-            libssl-dev \
-            clang \
-            mold \
-            cmake
-          echo "RUSTFLAGS=-C linker=clang -C link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
+        uses: awalsh128/cache-apt-pkgs-action@v2
+        with:
+          packages: >-
+            libxkbcommon-dev
+            libxkbcommon-x11-dev
+            libxcb1-dev
+            libxcb-render0-dev
+            libxcb-shape0-dev
+            libxcb-xfixes0-dev
+            libwayland-dev
+            libvulkan-dev
+            libfontconfig1-dev
+            libfreetype-dev
+            mold
+            zsync
+          version: 1.0
+
+      - name: Configure mold linker (Linux)
+        if: runner.os == 'Linux'
+        run: echo "RUSTFLAGS=-C linker=clang -C link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -76,30 +77,26 @@ jobs:
       - name: Package archive (Unix)
         if: runner.os != 'Windows'
         shell: bash
-        run: |
-          name="nsp-unpacker-${GITHUB_REF_NAME}-${{ matrix.target }}"
-          mkdir -p "dist/${name}/licenses"
-          cp "target/release/${{ matrix.bin }}" "dist/${name}/"
-          cp LICENSE "dist/${name}/"
-          cp licenses/* "dist/${name}/licenses/"
-          tar -C dist -czf "dist/${name}.tar.gz" "${name}"
+        run: bash .github/scripts/package-unix.sh "${GITHUB_REF_NAME}" "${{ matrix.target }}" "${{ matrix.bin }}"
+
+      - name: Package AppImage (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: bash .github/scripts/package-appimage.sh "${GITHUB_REF_NAME}" "${{ matrix.target }}" "${{ matrix.bin }}"
 
       - name: Package archive (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
-        run: |
-          $name = "nsp-unpacker-$env:GITHUB_REF_NAME-${{ matrix.target }}"
-          New-Item -ItemType Directory -Force -Path "dist/$name/licenses" | Out-Null
-          Copy-Item "target/release/${{ matrix.bin }}" "dist/$name/"
-          Copy-Item "LICENSE" "dist/$name/"
-          Copy-Item "licenses/*" "dist/$name/licenses/"
-          Compress-Archive -Path "dist/$name" -DestinationPath "dist/$name.zip"
+        run: .github/scripts/package-windows.ps1 -Tag $env:GITHUB_REF_NAME -Target "${{ matrix.target }}" -BinName "${{ matrix.bin }}"
 
       - name: Upload packaged archive
         uses: actions/upload-artifact@v4
         with:
           name: release-${{ matrix.target }}
-          path: dist/*.${{ matrix.ext }}
+          path: |
+            dist/*.${{ matrix.ext }}
+            dist/*.AppImage
+            dist/*.AppImage.zsync
 
   release:
     name: Publish GitHub Release

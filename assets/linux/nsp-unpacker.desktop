@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=NSP Unpacker
+Comment=Extract RomFS and ExeFS from Nintendo Switch NSPs using NSTool
+Exec=nsp-unpacker
+Icon=nsp-unpacker
+Categories=Utility;Archiving;
+Terminal=false
+StartupNotify=true
+StartupWMClass=nsp-unpacker

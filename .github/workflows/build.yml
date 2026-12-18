@@ -35,27 +35,27 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Linux dependencies
+      - name: Cache and install Linux dependencies
         if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            pkg-config \
-            libxkbcommon-dev \
-            libxkbcommon-x11-dev \
-            libxcb1-dev \
-            libxcb-render0-dev \
-            libxcb-shape0-dev \
-            libxcb-xfixes0-dev \
-            libwayland-dev \
-            libvulkan-dev \
-            libfontconfig1-dev \
-            libfreetype-dev \
-            libssl-dev \
-            clang \
-            mold \
-            cmake
-          echo "RUSTFLAGS=-C linker=clang -C link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
+        uses: awalsh128/cache-apt-pkgs-action@v2
+        with:
+          packages: >-
+            libxkbcommon-dev
+            libxkbcommon-x11-dev
+            libxcb1-dev
+            libxcb-render0-dev
+            libxcb-shape0-dev
+            libxcb-xfixes0-dev
+            libwayland-dev
+            libvulkan-dev
+            libfontconfig1-dev
+            libfreetype-dev
+            mold
+          version: 1.0
+
+      - name: Configure mold linker (Linux)
+        if: runner.os == 'Linux'
+        run: echo "RUSTFLAGS=-C linker=clang -C link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -74,12 +74,11 @@ jobs:
 
       - name: Stage artifact
         shell: bash
-        run: |
-          mkdir -p staging
-          cp "target/release/${{ matrix.bin }}" "staging/${{ matrix.artifact }}"
+        run: bash .github/scripts/stage-build-artifact.sh "${{ matrix.bin }}" "${{ matrix.artifact }}"
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.artifact }}
           path: staging/${{ matrix.artifact }}
+          compression-level: 1

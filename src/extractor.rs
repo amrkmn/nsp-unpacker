@@ -6,9 +6,87 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, UNIX_EPOCH};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+
+pub const STATE_FILE_NAME: &str = ".nsp-unpacker-state.json";
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct InputFingerprint {
+    pub path: String,
+    pub size: u64,
+    pub modified_secs: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExtractionState {
+    pub version: u32,
+    pub work_dir: String,
+    pub inputs: Vec<InputFingerprint>,
+    pub unpacked_nsps: Vec<usize>,
+    pub completed_targets: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResumeStatus {
+    None,
+    Resumable,
+    DifferentInputs,
+}
+
+pub fn fingerprint_inputs(inputs: &[PathBuf]) -> Result<Vec<InputFingerprint>, String> {
+    let mut out = Vec::with_capacity(inputs.len());
+    for p in inputs {
+        let meta = fs::metadata(p)
+            .map_err(|e| format!("Failed to read metadata for {}: {e}", p.display()))?;
+        let modified_secs = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let canonical = fs::canonicalize(p).unwrap_or_else(|_| p.clone());
+        out.push(InputFingerprint {
+            path: canonical.to_string_lossy().into_owned(),
+            size: meta.len(),
+            modified_secs,
+        });
+    }
+    Ok(out)
+}
+
+fn load_state(output: &Path) -> Option<ExtractionState> {
+    let raw = fs::read_to_string(output.join(STATE_FILE_NAME)).ok()?;
+    let state: ExtractionState = serde_json::from_str(&raw).ok()?;
+    if state.version != 1 || state.work_dir.is_empty() {
+        return None;
+    }
+    if !output.join(&state.work_dir).is_dir() {
+        return None;
+    }
+    Some(state)
+}
+
+fn save_state(output: &Path, state: &ExtractionState) -> Result<(), String> {
+    let raw = serde_json::to_string_pretty(state)
+        .map_err(|e| format!("Failed to serialize extraction checkpoint: {e}"))?;
+    fs::write(output.join(STATE_FILE_NAME), raw)
+        .map_err(|e| format!("Failed to write extraction checkpoint: {e}"))
+}
+
+pub fn check_resumable(output: &Path, inputs: &[PathBuf]) -> ResumeStatus {
+    let Some(state) = load_state(output) else {
+        return ResumeStatus::None;
+    };
+    if inputs.is_empty() {
+        return ResumeStatus::DifferentInputs;
+    }
+    match fingerprint_inputs(inputs) {
+        Ok(fp) if fp == state.inputs => ResumeStatus::Resumable,
+        _ => ResumeStatus::DifferentInputs,
+    }
+}
 
 pub const APP_NAME: &str = "NSP Unpacker";
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -98,6 +176,14 @@ pub fn nstool_binary_name() -> &'static str {
 
 pub fn detect_nstool() -> Option<PathBuf> {
     let bin_name = nstool_binary_name();
+    if let Some(appimage) = std::env::var_os("APPIMAGE") {
+        if let Some(dir) = PathBuf::from(appimage).parent() {
+            let local = dir.join(bin_name);
+            if local.is_file() {
+                return Some(local);
+            }
+        }
+    }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
             let local = dir.join(bin_name);
@@ -772,6 +858,9 @@ impl<R: ToolRunner, L: FnMut(String), P: FnMut(ProgressEvent)> Extractor<R, L, P
                 "All inputs must be .nsp files (compressed .nsz files are unsupported).".to_string(),
             );
         }
+        let fingerprints = fingerprint_inputs(inputs)?;
+        let mut state: Option<ExtractionState> = None;
+
         if self.output.exists() {
             if !self.output.is_dir() {
                 return Err(
@@ -781,19 +870,49 @@ impl<R: ToolRunner, L: FnMut(String), P: FnMut(ProgressEvent)> Extractor<R, L, P
             let mut entries = fs::read_dir(&self.output)
                 .map_err(|e| format!("Failed to inspect output folder: {e}"))?;
             if entries.next().is_some() {
-                return Err(
-                    "Choose a new or empty output folder to avoid mixing dumps.".to_string()
-                );
+                if let Some(existing) = load_state(&self.output) {
+                    if existing.inputs == fingerprints {
+                        state = Some(existing);
+                    } else {
+                        return Err(
+                            "This folder has an incomplete extraction for different NSP files. Choose an empty folder or clear it first."
+                                .to_string(),
+                        );
+                    }
+                } else {
+                    return Err(
+                        "Choose a new or empty output folder to avoid mixing dumps.".to_string()
+                    );
+                }
             }
         }
         fs::create_dir_all(&self.output)
             .map_err(|e| format!("Failed to create output folder: {e}"))?;
 
-        let work_dir = tempfile::Builder::new()
-            .prefix("_nsp_work_")
-            .tempdir_in(&self.output)
-            .map_err(|e| format!("Failed to create working directory: {e}"))?
-            .keep();
+        let (work_dir, mut state) = if let Some(existing) = state {
+            let wd = self.output.join(&existing.work_dir);
+            (self.log)("Resuming previous extraction from checkpoint.".to_string());
+            (wd, existing)
+        } else {
+            let wd = tempfile::Builder::new()
+                .prefix("_nsp_work_")
+                .tempdir_in(&self.output)
+                .map_err(|e| format!("Failed to create working directory: {e}"))?
+                .keep();
+            let wd_name = wd
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "_nsp_work".to_string());
+            let fresh = ExtractionState {
+                version: 1,
+                work_dir: wd_name,
+                inputs: fingerprints,
+                unpacked_nsps: Vec::new(),
+                completed_targets: Vec::new(),
+            };
+            save_state(&self.output, &fresh)?;
+            (wd, fresh)
+        };
         self.work = Some(work_dir.clone());
 
         (self.log)(
@@ -808,10 +927,23 @@ impl<R: ToolRunner, L: FnMut(String), P: FnMut(ProgressEvent)> Extractor<R, L, P
                 .file_name()
                 .map(|s| s.to_string_lossy().into_owned())
                 .unwrap_or_else(|| source.display().to_string());
-            (self.log)(format!("[{i}/{}] Unpacking {name}", inputs.len()));
             let folder = work_dir.join(format!("nsp-{i}"));
+            if state.unpacked_nsps.contains(&i) && folder.is_dir() {
+                (self.log)(format!(
+                    "[{i}/{}] Skipping already unpacked {name}",
+                    inputs.len()
+                ));
+                folders.push(folder);
+                continue;
+            }
+            if folder.exists() {
+                let _ = fs::remove_dir_all(&folder);
+            }
+            (self.log)(format!("[{i}/{}] Unpacking {name}", inputs.len()));
             let stage = format!("NSP {i}/{} - {name}", inputs.len());
             self.extract_files(source, &folder, &stage, &[], None)?;
+            state.unpacked_nsps.push(i);
+            save_state(&self.output, &state)?;
             folders.push(folder);
         }
 
@@ -855,6 +987,9 @@ impl<R: ToolRunner, L: FnMut(String), P: FnMut(ProgressEvent)> Extractor<R, L, P
                 metas.len()
             )));
             let folder = work_dir.join(format!("meta-{i}"));
+            if folder.exists() {
+                let _ = fs::remove_dir_all(&folder);
+            }
             let args = vec!["-x".to_string(), folder.to_string_lossy().into_owned()];
             self.run_tool(&args, meta, true, &mut || {})?;
             let cnmts: Vec<PathBuf> = collect_files_recursive(&folder)?
@@ -955,17 +1090,40 @@ impl<R: ToolRunner, L: FnMut(String), P: FnMut(ProgressEvent)> Extractor<R, L, P
                     None
                 };
 
-                (self.log)(format!("  Program {index}: ExeFS"));
-                self.dump_partition(content, 0, &target.join("exefs"), base_content)?;
-                if !target.join("exefs").join("main").is_file() {
-                    return Err(format!(
-                        "Missing ExeFS main in {}. Extraction is incomplete.",
-                        target.display()
-                    ));
+                let exefs_key = format!("game:{app_id:016X}:prog:{index}:exefs");
+                let exefs_dir = target.join("exefs");
+                if state.completed_targets.contains(&exefs_key) && exefs_dir.join("main").is_file()
+                {
+                    (self.log)(format!("  Program {index}: ExeFS (already extracted, skipping)"));
+                } else {
+                    if exefs_dir.exists() {
+                        let _ = fs::remove_dir_all(&exefs_dir);
+                    }
+                    (self.log)(format!("  Program {index}: ExeFS"));
+                    self.dump_partition(content, 0, &exefs_dir, base_content)?;
+                    if !exefs_dir.join("main").is_file() {
+                        return Err(format!(
+                            "Missing ExeFS main in {}. Extraction is incomplete.",
+                            target.display()
+                        ));
+                    }
+                    state.completed_targets.push(exefs_key);
+                    save_state(&self.output, &state)?;
                 }
 
-                (self.log)(format!("  Program {index}: RomFS (this can take a while)"));
-                self.dump_partition(content, 1, &target.join("romfs"), base_content)?;
+                let romfs_key = format!("game:{app_id:016X}:prog:{index}:romfs");
+                let romfs_dir = target.join("romfs");
+                if state.completed_targets.contains(&romfs_key) && romfs_dir.is_dir() {
+                    (self.log)(format!("  Program {index}: RomFS (already extracted, skipping)"));
+                } else {
+                    if romfs_dir.exists() {
+                        let _ = fs::remove_dir_all(&romfs_dir);
+                    }
+                    (self.log)(format!("  Program {index}: RomFS (this can take a while)"));
+                    self.dump_partition(content, 1, &romfs_dir, base_content)?;
+                    state.completed_targets.push(romfs_key);
+                    save_state(&self.output, &state)?;
+                }
             }
 
             results.push(ExtractionEntry {
@@ -1007,7 +1165,21 @@ impl<R: ToolRunner, L: FnMut(String), P: FnMut(ProgressEvent)> Extractor<R, L, P
                 } else {
                     root.join(format!("content-{}", content.index))
                 };
-                self.dump_partition(content, 0, &target.join("romfs"), None)?;
+                let dlc_key = format!("dlc:{:016X}:content:{}", dlc.title_id, content.index);
+                let romfs_dir = target.join("romfs");
+                if state.completed_targets.contains(&dlc_key) && romfs_dir.is_dir() {
+                    (self.log)(format!(
+                        "  DLC {:016X} content {}: already extracted, skipping",
+                        dlc.title_id, content.index
+                    ));
+                } else {
+                    if romfs_dir.exists() {
+                        let _ = fs::remove_dir_all(&romfs_dir);
+                    }
+                    self.dump_partition(content, 0, &romfs_dir, None)?;
+                    state.completed_targets.push(dlc_key);
+                    save_state(&self.output, &state)?;
+                }
             }
 
             results.push(ExtractionEntry {
@@ -1032,9 +1204,13 @@ impl<R: ToolRunner, L: FnMut(String), P: FnMut(ProgressEvent)> Extractor<R, L, P
         (self.progress)(ProgressEvent::indeterminate(
             "Finishing and removing temporary NCAs",
         ));
-        // Only delete the unique working directory created by this invocation.
+        // Only delete the unique working directory and checkpoint created by this invocation.
         fs::remove_dir_all(&work_dir)
             .map_err(|e| format!("Failed to remove working directory: {e}"))?;
+        let state_file = self.output.join(STATE_FILE_NAME);
+        if state_file.is_file() {
+            let _ = fs::remove_file(&state_file);
+        }
 
         (self.log)(format!("Done. Files are in {}", self.output.display()));
         (self.progress)(ProgressEvent::determinate("Complete", 1, 1, "", 0));
@@ -1410,5 +1586,44 @@ mod tests {
                 PathBuf::from("/tmp/update.nsp"),
             ]
         );
+    }
+
+    #[test]
+    fn test_checkpoint_resume_detection() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tmp.path().join("out");
+        let work = out.join("_nsp_work_test");
+        fs::create_dir_all(&work).unwrap();
+
+        let nsp_a = tmp.path().join("a.nsp");
+        let nsp_b = tmp.path().join("b.nsp");
+        fs::write(&nsp_a, b"game-a").unwrap();
+        fs::write(&nsp_b, b"game-b").unwrap();
+
+        // Non-empty folder without checkpoint -> None
+        assert_eq!(check_resumable(&out, &[nsp_a.clone()]), ResumeStatus::None);
+
+        let state = ExtractionState {
+            version: 1,
+            work_dir: "_nsp_work_test".to_string(),
+            inputs: fingerprint_inputs(&[nsp_a.clone()]).unwrap(),
+            unpacked_nsps: vec![1],
+            completed_targets: vec![],
+        };
+        save_state(&out, &state).unwrap();
+
+        // Matching inputs -> Resumable
+        assert_eq!(
+            check_resumable(&out, &[nsp_a.clone()]),
+            ResumeStatus::Resumable
+        );
+        // Different inputs -> DifferentInputs
+        assert_eq!(
+            check_resumable(&out, &[nsp_a.clone(), nsp_b.clone()]),
+            ResumeStatus::DifferentInputs
+        );
+        // Missing work dir -> None
+        fs::remove_dir_all(&work).unwrap();
+        assert_eq!(check_resumable(&out, &[nsp_a]), ResumeStatus::None);
     }
 }

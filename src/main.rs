@@ -1,30 +1,41 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod ui_helpers;
+
 use std::borrow::Cow;
-use std::path::PathBuf;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _, Theme, ThemeMode,
-    WindowExt as _,
+    ActiveTheme as _, Disableable as _, StyledExt as _, Theme, ThemeMode, TitleBar, WindowExt as _,
     button::{Button, ButtonVariants as _},
     dialog::{DialogDescription, DialogFooter},
     h_flex,
     input::{Input, InputState, Textarea, TextareaState},
     label::Label,
-    progress::Progress,
-    scroll::{ScrollableElement as _, ScrollbarAxis},
-    v_flex,
+    scroll::ScrollableElement as _,
+    tooltip::Tooltip,
+    v_flex, window_corner_radii,
 };
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use nsp_unpacker::config::{AppConfig, ThemePref, load_config, save_config};
 use nsp_unpacker::extractor::{
-    APP_NAME, APP_VERSION, Extractor, NSTOOL_CREDIT, ProgressEvent, RealRunner, detect_nstool,
-    detect_prod_keys, expand_user_path, parse_nsp_paths,
+    APP_NAME, APP_VERSION, Extractor, NSTOOL_CREDIT, ProgressEvent, RealRunner, ResumeStatus,
+    check_resumable, detect_nstool, detect_prod_keys, expand_user_path, parse_nsp_paths,
+};
+
+use ui_helpers::{
+    AppAssets, ICON_ALERT, ICON_ARROW_RIGHT, ICON_CHECK, ICON_CHECK_CIRCLE, ICON_CIRCLE,
+    ICON_CLIPBOARD, ICON_COPY, ICON_DOWNLOAD, ICON_FILE, ICON_FOLDER, ICON_INFO, ICON_LOADER,
+    ICON_MINUS_CIRCLE, ICON_PLUS, ICON_THEME, ICON_X, ICON_X_CIRCLE, NspEntryMeta, NspKind,
+    UiPalette, analyze_nsp_entries, app_icon_asset, format_bytes, format_display_dir,
+    format_duration_secs, icon_svg, open_in_file_manager, wrappable_path,
 };
 
 const OWN_LICENSE: &str = include_str!("../LICENSE");
@@ -45,6 +56,22 @@ fn load_embedded_fonts(cx: &App) {
     let _ = cx.text_system().add_fonts(fonts);
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AppScreen {
+    Ready,
+    Extracting,
+    Finished,
+    Failed,
+}
+
+#[derive(Clone)]
+struct OutputItem {
+    title: String,
+    subtitle: String,
+    path: PathBuf,
+    is_dlc: bool,
+}
+
 enum WorkerMessage {
     Log(String),
     Progress(ProgressEvent),
@@ -53,21 +80,105 @@ enum WorkerMessage {
 }
 
 struct UnpackerApp {
+    screen: AppScreen,
     tool_input: Entity<InputState>,
     keys_input: Entity<InputState>,
     output_input: Entity<InputState>,
     nsp_paths: Vec<PathBuf>,
-    nsp_scroll_handle: ScrollHandle,
+    last_run_entries: Vec<NspEntryMeta>,
     log_input: Entity<TextareaState>,
     log_buffer: String,
+    log_copied: bool,
     theme_pref: ThemePref,
     running: bool,
     cancelled: Arc<AtomicBool>,
     indeterminate: bool,
     progress_value: f32,
     percent_text: String,
-    status_text: String,
-    current_file_text: String,
+    stage_title: String,
+    stage_detail: String,
+    current_stage: usize, // 0: Unpack & metadata, 1: ExeFS, 2: RomFS, 3: DLC & cleanup
+    active_unpack_index: Option<usize>,
+    failed_stage: Option<usize>,
+    run_started: Option<Instant>,
+    elapsed_secs: u64,
+    last_output_dir: Option<PathBuf>,
+    output_items: Vec<OutputItem>,
+    last_error: String,
+    pending_session: Option<(String, Vec<String>)>,
+    show_resume_banner: bool,
+}
+
+impl Drop for UnpackerApp {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+    }
+}
+
+fn build_file_tooltip(
+    file_name: String,
+    dir_display: String,
+    pal: UiPalette,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyView {
+    let wrapped_file = wrappable_path(&file_name);
+    let wrapped_dir = wrappable_path(&dir_display);
+    Tooltip::element(move |_, _| {
+        v_flex()
+            .max_w(px(460.0))
+            .gap(px(3.0))
+            .py(px(2.0))
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .line_height(px(16.0))
+                    .font_semibold()
+                    .text_color(pal.text)
+                    .child(wrapped_file.clone()),
+            )
+            .child(
+                div()
+                    .font_family(MONO_FONT_FAMILY)
+                    .text_size(px(11.0))
+                    .line_height(px(15.0))
+                    .text_color(pal.text_muted)
+                    .child(wrapped_dir.clone()),
+            )
+    })
+    .build(window, cx)
+}
+
+fn build_path_tooltip(
+    label: &'static str,
+    path_display: String,
+    pal: UiPalette,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyView {
+    let wrapped = wrappable_path(&path_display);
+    Tooltip::element(move |_, _| {
+        v_flex()
+            .max_w(px(460.0))
+            .gap(px(3.0))
+            .py(px(2.0))
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .font_semibold()
+                    .text_color(pal.text_muted)
+                    .child(label),
+            )
+            .child(
+                div()
+                    .font_family(MONO_FONT_FAMILY)
+                    .text_size(px(12.0))
+                    .line_height(px(16.0))
+                    .text_color(pal.text)
+                    .child(wrapped.clone()),
+            )
+    })
+    .build(window, cx)
 }
 
 fn clickable_button(id: impl Into<ElementId>, disabled: bool) -> Button {
@@ -112,9 +223,139 @@ fn apply_theme_pref(pref: ThemePref, window: &mut Window, cx: &mut App) {
     Theme::update(cx, |theme| {
         theme.font_family = UI_FONT_FAMILY.into();
         theme.mono_font_family = MONO_FONT_FAMILY.into();
-        let alpha = if theme.mode.is_dark() { 0.65 } else { 0.45 };
+        theme.window_radius = px(10.0);
+        let is_dark = theme.mode.is_dark();
+        let pal = UiPalette::for_mode(is_dark);
+        theme.colors.background = pal.bg.into();
+        theme.colors.foreground = pal.text.into();
+        theme.colors.muted_foreground = pal.text_muted.into();
+        theme.colors.border = pal.input_border.into();
+        theme.colors.input = pal.input_border.into();
+        theme.colors.secondary = pal.btn_bg.into();
+        theme.colors.secondary_hover = pal.btn_hover.into();
+        theme.colors.primary = pal.accent.into();
+        theme.colors.primary_hover = pal.accent_hover.into();
+        theme.colors.primary_foreground = pal.accent_fg.into();
+        theme.colors.title_bar = pal.chrome_bg.into();
+        theme.colors.title_bar_border = pal.divider.into();
+        let alpha = if is_dark { 0.68 } else { 0.45 };
         theme.colors.overlay = hsla(0.0, 0.0, 0.0, alpha);
     });
+}
+
+fn format_count(n: usize) -> String {
+    let s = n.to_string();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (i, ch) in s.chars().enumerate() {
+        let rem = s.len() - i;
+        if i > 0 && rem % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn detect_stage_from_log(line: &str) -> Option<usize> {
+    let trimmed = line.trim();
+    if trimmed.starts_with("Extracting DLC ")
+        || trimmed.starts_with("DLC ")
+        || trimmed.starts_with("Done.")
+    {
+        Some(3)
+    } else if trimmed.contains(": RomFS") {
+        Some(2)
+    } else if trimmed.contains(": ExeFS") || trimmed.starts_with("Extracting game ") {
+        Some(1)
+    } else if trimmed.starts_with("Extracting NSP ")
+        || trimmed.starts_with("Reading title metadata")
+        || trimmed.contains("] Unpacking ")
+        || trimmed.contains("] Skipping already unpacked ")
+    {
+        Some(0)
+    } else {
+        None
+    }
+}
+
+fn detect_stage_from_progress(stage: &str) -> Option<usize> {
+    let trimmed = stage.trim();
+    if trimmed.starts_with("Finishing ") || trimmed == "Complete" {
+        Some(3)
+    } else if trimmed == "RomFS" || trimmed.ends_with(": RomFS") {
+        Some(2)
+    } else if trimmed == "ExeFS" || trimmed.ends_with(": ExeFS") {
+        Some(1)
+    } else if trimmed.starts_with("NSP ")
+        || trimmed.starts_with("Counting files: NSP ")
+        || trimmed.starts_with("Reading metadata")
+    {
+        Some(0)
+    } else {
+        None
+    }
+}
+
+fn parse_unpack_index(text: &str) -> Option<usize> {
+    // Matches "[3/4] Unpacking ..." or "NSP 3/4 - ..."
+    if let Some(rest) = text.trim().strip_prefix('[') {
+        let slash = rest.find('/')?;
+        let n: usize = rest[..slash].parse().ok()?;
+        return n.checked_sub(1);
+    }
+    let after_nsp = text.trim().strip_prefix("NSP ")
+        .or_else(|| text.trim().strip_prefix("Counting files: NSP "))?;
+    let slash = after_nsp.find('/')?;
+    let n: usize = after_nsp[..slash].parse().ok()?;
+    n.checked_sub(1)
+}
+
+fn discover_output_items(out_dir: &Path) -> Vec<OutputItem> {
+    let mut items = Vec::new();
+    let manifest_path = out_dir.join("extraction.json");
+    if let Ok(raw) = fs::read_to_string(&manifest_path) {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+            if let Some(arr) = val.as_array() {
+                for entry in arr {
+                    let kind = entry.get("kind").and_then(|v| v.as_str()).unwrap_or("game");
+                    let tid = entry
+                        .get("title_id")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("Title");
+                    let ver = entry.get("version").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+                    let folder = entry.get("folder").and_then(|v| v.as_str());
+                    if let Some(folder_str) = folder {
+                        let is_dlc = kind == "dlc";
+                        let subtitle = if is_dlc {
+                            "DLC · kept separate".to_string()
+                        } else if ver > 0 {
+                            format!("Base + update {}", ui_helpers::format_title_version(ver))
+                        } else {
+                            "Base game".to_string()
+                        };
+                        items.push(OutputItem {
+                            title: format!("Title {tid}"),
+                            subtitle,
+                            path: PathBuf::from(folder_str),
+                            is_dlc,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    if items.is_empty() {
+        items.push(OutputItem {
+            title: out_dir
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "Output folder".to_string()),
+            subtitle: "Extracted game files".to_string(),
+            path: out_dir.to_path_buf(),
+            is_dlc: false,
+        });
+    }
+    items
 }
 
 impl UnpackerApp {
@@ -162,40 +403,80 @@ impl UnpackerApp {
                 .placeholder("Path to prod.keys")
                 .default_value(keys_default)
         });
+        let (restored_output, restored_inputs, pending_session) =
+            if let Some(ref out_str) = saved.last_output {
+                let out_path = expand_user_path(out_str);
+                let in_paths: Vec<PathBuf> = saved
+                    .last_inputs
+                    .iter()
+                    .map(|s| expand_user_path(s))
+                    .collect();
+                if check_resumable(&out_path, &in_paths) == ResumeStatus::Resumable {
+                    (
+                        out_str.clone(),
+                        in_paths,
+                        Some((out_str.clone(), saved.last_inputs.clone())),
+                    )
+                } else {
+                    (String::new(), Vec::new(), None)
+                }
+            } else {
+                (String::new(), Vec::new(), None)
+            };
+
         let output_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Choose a new or empty output folder")
+            InputState::new(window, cx)
+                .placeholder("Choose a new or empty output folder")
+                .default_value(restored_output)
         });
         let log_input = cx.new(|cx| {
             TextareaState::new(window, cx).placeholder("Extraction log will appear here…")
         });
 
         Self {
+            screen: AppScreen::Ready,
             tool_input,
             keys_input,
             output_input,
-            nsp_paths: Vec::new(),
-            nsp_scroll_handle: ScrollHandle::new(),
+            nsp_paths: restored_inputs,
+            last_run_entries: Vec::new(),
             log_input,
             log_buffer: String::new(),
+            log_copied: false,
             theme_pref: saved.theme,
             running: false,
             cancelled: Arc::new(AtomicBool::new(false)),
             indeterminate: false,
             progress_value: 0.0,
-            percent_text: "0.0%".to_string(),
-            status_text: "Ready - percentage is based on completed files in the current stage."
-                .to_string(),
-            current_file_text: String::new(),
+            percent_text: "0%".to_string(),
+            stage_title: "Preparing extraction…".to_string(),
+            stage_detail: String::new(),
+            current_stage: 0,
+            active_unpack_index: None,
+            failed_stage: None,
+            run_started: None,
+            elapsed_secs: 0,
+            last_output_dir: None,
+            output_items: Vec::new(),
+            last_error: String::new(),
+            show_resume_banner: pending_session.is_some(),
+            pending_session,
         }
     }
 
     fn persist_config(&self, cx: &App) {
         let tool = self.tool_input.read(cx).value().trim().to_string();
         let keys = self.keys_input.read(cx).value().trim().to_string();
+        let (last_output, last_inputs) = match &self.pending_session {
+            Some((out, ins)) => (Some(out.clone()), ins.clone()),
+            None => (None, Vec::new()),
+        };
         save_config(&AppConfig {
             nstool_path: (!tool.is_empty()).then_some(tool),
             keys_path: (!keys.is_empty()).then_some(keys),
             theme: self.theme_pref,
+            last_output,
+            last_inputs,
         });
     }
 
@@ -226,7 +507,10 @@ impl UnpackerApp {
                         if save_after {
                             let _ = this.update(cx, |app, cx| {
                                 app.persist_config(cx);
+                                cx.notify();
                             });
+                        } else {
+                            let _ = this.update(cx, |_, cx| cx.notify());
                         }
                     });
                 }
@@ -331,6 +615,133 @@ impl UnpackerApp {
         });
     }
 
+    fn open_tools_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let tool_input = self.tool_input.clone();
+        let keys_input = self.keys_input.clone();
+        let app_weak = cx.entity().downgrade();
+
+        window.open_dialog(cx, move |dialog, _, _| {
+            let tool_for_browse = tool_input.clone();
+            let keys_for_browse = keys_input.clone();
+            let app_for_tool = app_weak.clone();
+            let app_for_keys = app_weak.clone();
+            let app_for_auto = app_weak.clone();
+            let app_for_done = app_weak.clone();
+            let tool_for_auto = tool_input.clone();
+            let keys_for_auto = keys_input.clone();
+
+            dialog
+                .title("Tools & keys")
+                .overlay(true)
+                .overlay_closable(true)
+                .close_button(false)
+                .w(px(620.0))
+                .child(
+                    v_flex()
+                        .gap_3()
+                        .child(
+                            v_flex()
+                                .gap_1()
+                                .child(Label::new("NSTool executable").text_sm().font_medium())
+                                .child(
+                                    h_flex()
+                                        .gap_2()
+                                        .items_center()
+                                        .child(div().flex_1().child(Input::new(&tool_input)))
+                                        .child(
+                                            clickable_button("dlg-browse-tool", false)
+                                                .label("Browse…")
+                                                .on_click(move |_, window, cx| {
+                                                    if let Some(app) = app_for_tool.upgrade() {
+                                                        app.update(cx, |this, cx| {
+                                                            this.browse_path(
+                                                                tool_for_browse.clone(),
+                                                                false,
+                                                                true,
+                                                                "Select NSTool executable",
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        });
+                                                    }
+                                                }),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            v_flex()
+                                .gap_1()
+                                .child(Label::new("prod.keys").text_sm().font_medium())
+                                .child(
+                                    h_flex()
+                                        .gap_2()
+                                        .items_center()
+                                        .child(div().flex_1().child(Input::new(&keys_input)))
+                                        .child(
+                                            clickable_button("dlg-browse-keys", false)
+                                                .label("Browse…")
+                                                .on_click(move |_, window, cx| {
+                                                    if let Some(app) = app_for_keys.upgrade() {
+                                                        app.update(cx, |this, cx| {
+                                                            this.browse_path(
+                                                                keys_for_browse.clone(),
+                                                                false,
+                                                                true,
+                                                                "Select prod.keys",
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        });
+                                                    }
+                                                }),
+                                        ),
+                                ),
+                        ),
+                )
+                .footer(
+                    DialogFooter::new()
+                        .child(
+                            clickable_button("dlg-auto-detect", false)
+                                .label("Auto-detect")
+                                .on_click(move |_, window, cx| {
+                                    let detected_tool = detect_nstool();
+                                    let detected_keys = detect_prod_keys(detected_tool.as_deref());
+                                    if let Some(t) = detected_tool {
+                                        let s = t.to_string_lossy().into_owned();
+                                        tool_for_auto
+                                            .update(cx, |st, cx| st.set_value(s, window, cx));
+                                    }
+                                    if let Some(k) = detected_keys {
+                                        let s = k.to_string_lossy().into_owned();
+                                        keys_for_auto
+                                            .update(cx, |st, cx| st.set_value(s, window, cx));
+                                    }
+                                    if let Some(app) = app_for_auto.upgrade() {
+                                        app.update(cx, |this, cx| {
+                                            this.persist_config(cx);
+                                            cx.notify();
+                                        });
+                                    }
+                                }),
+                        )
+                        .child(
+                            clickable_button("dlg-tools-done", false)
+                                .label("Done")
+                                .primary()
+                                .on_click(move |_, window, cx| {
+                                    if let Some(app) = app_for_done.upgrade() {
+                                        app.update(cx, |this, cx| {
+                                            this.persist_config(cx);
+                                            cx.notify();
+                                        });
+                                    }
+                                    window.close_dialog(cx);
+                                }),
+                        ),
+                )
+        });
+    }
+
     fn clear_paths(&mut self, cx: &mut Context<Self>) {
         if !self.nsp_paths.is_empty() {
             self.nsp_paths.clear();
@@ -339,6 +750,14 @@ impl UnpackerApp {
     }
 
     fn append_log(&mut self, line: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(idx) = parse_unpack_index(line) {
+            self.active_unpack_index = Some(idx);
+        }
+        if let Some(stage) = detect_stage_from_log(line) {
+            if stage >= self.current_stage {
+                self.current_stage = stage;
+            }
+        }
         if !self.log_buffer.is_empty() {
             self.log_buffer.push('\n');
         }
@@ -349,31 +768,60 @@ impl UnpackerApp {
         });
     }
 
+    fn copy_log(&mut self, cx: &mut Context<Self>) {
+        if !self.log_buffer.is_empty() {
+            cx.write_to_clipboard(ClipboardItem::new_string(self.log_buffer.clone()));
+            self.log_copied = true;
+            cx.notify();
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(Duration::from_secs(2)).await;
+                let _ = this.update(cx, |app, cx| {
+                    app.log_copied = false;
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+    }
+
     fn apply_progress(&mut self, event: ProgressEvent) {
+        if let Some(idx) = parse_unpack_index(&event.stage) {
+            self.active_unpack_index = Some(idx);
+        }
+        if let Some(stage) = detect_stage_from_progress(&event.stage) {
+            if stage >= self.current_stage {
+                self.current_stage = stage;
+            }
+        }
+
         let Some(total) = event.total else {
             self.indeterminate = true;
             self.progress_value = 0.0;
-            self.percent_text = "...".to_string();
-            self.status_text = event.stage;
-            self.current_file_text.clear();
+            self.percent_text = "…".to_string();
+            self.stage_title = event.stage;
+            self.stage_detail.clear();
             return;
         };
 
         self.indeterminate = false;
         let pct = event.percentage().unwrap_or(0.0);
         self.progress_value = pct as f32;
-        self.percent_text = format!("{pct:.1}%");
-        self.status_text = format!(
-            "{} - {}/{} files completed",
-            event.stage,
-            format_count(event.completed),
-            format_count(total)
-        );
+        self.percent_text = format!("{pct:.0}%");
+        self.stage_title = event.stage;
         if event.current.is_empty() {
-            self.current_file_text.clear();
+            self.stage_detail = format!(
+                "{} of {} files",
+                format_count(event.completed),
+                format_count(total)
+            );
         } else {
             let mib = (event.current_bytes as f64) / (1024.0 * 1024.0);
-            self.current_file_text = format!("Writing {} ({mib:.1} MiB written)", event.current);
+            self.stage_detail = format!(
+                "{} of {} files · {} ({mib:.1} MiB)",
+                format_count(event.completed),
+                format_count(total),
+                event.current
+            );
         }
     }
 
@@ -385,14 +833,43 @@ impl UnpackerApp {
         let keys_raw = self.keys_input.read(cx).value().to_string();
         let output_raw = self.output_input.read(cx).value().to_string();
 
-        if tool_raw.trim().is_empty() || keys_raw.trim().is_empty() || output_raw.trim().is_empty()
-        {
+        if self.nsp_paths.is_empty() {
             open_notice_dialog(
                 window,
                 cx,
-                "Missing paths",
-                "Choose NSTool, prod.keys, and an output folder.",
+                "No game files",
+                "Add at least one .nsp file before extracting.",
             );
+            return;
+        }
+        let mut missing = Vec::new();
+        if tool_raw.trim().is_empty() {
+            missing.push("NSTool executable");
+        }
+        if keys_raw.trim().is_empty() {
+            missing.push("prod.keys");
+        }
+        if output_raw.trim().is_empty() {
+            missing.push("an output folder");
+        }
+        if !missing.is_empty() {
+            let (title, detail) = match missing.as_slice() {
+                [only] => (
+                    if *only == "an output folder" {
+                        "Missing output folder"
+                    } else {
+                        "Missing path"
+                    },
+                    format!("Choose {only} before extracting."),
+                ),
+                [a, b] => ("Missing paths", format!("Choose {a} and {b} before extracting.")),
+                _ => (
+                    "Missing paths",
+                    "Choose NSTool executable, prod.keys, and an output folder before extracting."
+                        .to_string(),
+                ),
+            };
+            open_notice_dialog(window, cx, title, detail);
             return;
         }
 
@@ -400,15 +877,37 @@ impl UnpackerApp {
         let keys = expand_user_path(&keys_raw);
         let output = expand_user_path(&output_raw);
         let inputs = self.nsp_paths.clone();
+        self.pending_session = Some((
+            output_raw.trim().to_string(),
+            inputs
+                .iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect(),
+        ));
         self.persist_config(cx);
 
+        self.last_run_entries = analyze_nsp_entries(&inputs);
+        self.screen = AppScreen::Extracting;
         self.running = true;
         self.cancelled.store(false, Ordering::SeqCst);
         self.indeterminate = true;
         self.progress_value = 0.0;
-        self.percent_text = "...".to_string();
-        self.status_text = "Preparing extraction...".to_string();
-        self.current_file_text.clear();
+        self.percent_text = "…".to_string();
+        self.stage_title = "Preparing extraction…".to_string();
+        self.stage_detail.clear();
+        self.current_stage = 0;
+        self.active_unpack_index = Some(0);
+        self.failed_stage = None;
+        self.run_started = Some(Instant::now());
+        self.elapsed_secs = 0;
+        self.last_output_dir = Some(output.clone());
+        self.output_items.clear();
+        self.last_error.clear();
+        self.show_resume_banner = false;
+        self.log_buffer.clear();
+        self.log_input.update(cx, |state, cx| {
+            state.set_value(String::new(), window, cx);
+        });
         cx.notify();
 
         let (tx, rx) = mpsc::channel::<WorkerMessage>();
@@ -464,40 +963,44 @@ impl UnpackerApp {
                         let _ = this.update(cx, |app, cx| {
                             for msg in batch {
                                 match msg {
-                                    WorkerMessage::Log(line) => app.append_log(&line, window, cx),
+                                    WorkerMessage::Log(line) => {
+                                        app.append_log(&line, window, cx);
+                                    }
                                     WorkerMessage::Progress(event) => app.apply_progress(event),
                                     WorkerMessage::Done(out_dir) => {
                                         app.running = false;
                                         app.indeterminate = false;
-                                        app.nsp_paths.clear();
+                                        app.progress_value = 100.0;
+                                        app.percent_text = "100%".to_string();
+                                        app.current_stage = 3;
+                                        app.elapsed_secs = app
+                                            .run_started
+                                            .map(|t| t.elapsed().as_secs())
+                                            .unwrap_or(0);
+                                        app.output_items = discover_output_items(&out_dir);
+                                        app.last_output_dir = Some(out_dir);
+                                        app.pending_session = None;
+                                        app.persist_config(cx);
+                                        app.screen = AppScreen::Finished;
                                         finished = true;
-                                        let out_str = out_dir.display().to_string();
-                                        app.append_log(&out_str, window, cx);
-                                        open_notice_dialog(
-                                            window,
-                                            cx,
-                                            "Extraction complete",
-                                            format!(
-                                                "RomFS / ExeFS extraction complete.\n\n{out_str}"
-                                            ),
+                                        let done_msg = format!(
+                                            "Done in {}",
+                                            format_duration_secs(app.elapsed_secs)
                                         );
+                                        app.append_log(&done_msg, window, cx);
                                     }
                                     WorkerMessage::Error(detail) => {
                                         app.running = false;
                                         app.indeterminate = false;
-                                        app.status_text = if app.cancelled.load(Ordering::SeqCst) {
-                                            "Cancelled".to_string()
-                                        } else {
-                                            "Extraction stopped".to_string()
-                                        };
+                                        app.elapsed_secs = app
+                                            .run_started
+                                            .map(|t| t.elapsed().as_secs())
+                                            .unwrap_or(0);
+                                        app.failed_stage = Some(app.current_stage);
+                                        app.last_error = detail.clone();
+                                        app.screen = AppScreen::Failed;
                                         finished = true;
                                         app.append_log(&detail, window, cx);
-                                        open_notice_dialog(
-                                            window,
-                                            cx,
-                                            "Extraction stopped",
-                                            detail,
-                                        );
                                     }
                                 }
                             }
@@ -522,9 +1025,36 @@ impl UnpackerApp {
     fn cancel_extraction(&mut self, cx: &mut Context<Self>) {
         if self.running {
             self.cancelled.store(true, Ordering::SeqCst);
-            self.status_text = "Cancelling...".to_string();
+            self.stage_title = "Cancelling…".to_string();
             cx.notify();
         }
+    }
+
+    fn discard_resume_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_resume_banner = false;
+        self.pending_session = None;
+        self.nsp_paths.clear();
+        self.last_run_entries.clear();
+        self.output_input.update(cx, |state, cx| {
+            state.set_value(String::new(), window, cx);
+        });
+        self.persist_config(cx);
+        cx.notify();
+    }
+
+    fn reset_to_ready(&mut self, clear_files: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.screen = AppScreen::Ready;
+        self.failed_stage = None;
+        self.last_error.clear();
+        if clear_files {
+            self.nsp_paths.clear();
+            self.last_run_entries.clear();
+            self.log_buffer.clear();
+            self.log_input.update(cx, |state, cx| {
+                state.set_value(String::new(), window, cx);
+            });
+        }
+        cx.notify();
     }
 
     fn toggle_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -576,143 +1106,854 @@ impl UnpackerApp {
                 )
         });
     }
-}
 
-fn format_count(n: usize) -> String {
-    let s = n.to_string();
-    let mut out = String::with_capacity(s.len() + s.len() / 3);
-    for (i, ch) in s.chars().rev().enumerate() {
-        if i > 0 && i % 3 == 0 {
-            out.push(',');
-        }
-        out.push(ch);
+    fn render_kind_badge(&self, kind: NspKind, pal: &UiPalette) -> Div {
+        let (bg, fg) = match kind {
+            NspKind::Base => (pal.base_bg, pal.base_fg),
+            NspKind::Update => (pal.update_bg, pal.update_fg),
+            NspKind::Dlc => (pal.dlc_bg, pal.dlc_fg),
+            NspKind::Unknown => (pal.neutral_badge_bg, pal.neutral_badge_fg),
+        };
+        div()
+            .w(px(56.0))
+            .py(px(2.0))
+            .rounded(px(6.0))
+            .bg(bg)
+            .text_color(fg)
+            .text_size(px(11.0))
+            .font_semibold()
+            .flex()
+            .items_center()
+            .justify_center()
+            .flex_shrink_0()
+            .child(kind.label())
     }
-    out.chars().rev().collect()
-}
 
-impl Render for UnpackerApp {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let muted = cx.theme().muted_foreground;
-        let theme_label = self.theme_pref.label();
-        let running = self.running;
+    fn render_stage_bars(&self, pal: &UiPalette, failed_at: Option<usize>, all_done: bool) -> Div {
+        let labels = ["Unpack & metadata", "ExeFS", "RomFS", "DLC & cleanup"];
+        let mut grid = h_flex().w_full().gap_3();
+        for (i, label) in labels.iter().enumerate() {
+            let (bar_color, text_color, bold) = if all_done {
+                (pal.success, pal.success, true)
+            } else if failed_at == Some(i) {
+                (pal.error, pal.error, true)
+            } else if i < self.current_stage {
+                (pal.success, pal.success, true)
+            } else if i == self.current_stage && failed_at.is_none() {
+                (pal.progress, pal.text, true)
+            } else {
+                (pal.dashed_border, pal.text_muted, false)
+            };
 
-        let tool_entity = self.tool_input.clone();
-        let keys_entity = self.keys_input.clone();
-        let output_entity = self.output_input.clone();
+            let mut lbl = div()
+                .text_size(px(12.0))
+                .text_color(text_color)
+                .child(*label);
+            if bold {
+                lbl = lbl.font_semibold();
+            } else {
+                lbl = lbl.font_medium();
+            }
+
+            grid = grid.child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_2()
+                    .child(div().w_full().h(px(3.0)).rounded(px(2.0)).bg(bar_color))
+                    .child(lbl),
+            );
+        }
+        grid
+    }
+
+    fn render_log_section(&self, pal: &UiPalette, cx: &mut Context<Self>) -> Div {
+        let copy_label = if self.log_copied {
+            "Copied"
+        } else {
+            "Copy log"
+        };
+        let has_logs = !self.log_buffer.is_empty();
 
         v_flex()
-            .size_full()
-            .p_4()
-            .gap_3()
-            .bg(cx.theme().background)
-            .text_color(cx.theme().foreground)
-            // Header
+            .flex_shrink_0()
+            .gap_2()
             .child(
                 h_flex()
-                    .flex_shrink_0()
+                    .items_center()
                     .justify_between()
-                    .items_start()
-                    .gap_2()
                     .child(
-                        v_flex()
-                            .gap_1()
-                            .child(Label::new("Extract NSP game files").text_xl().font_bold())
-                            .child(
-                                Label::new(
-                                    "Add base game, updates, and DLC together. The newest supplied update is applied automatically.",
-                                )
-                                .text_sm()
-                                .text_color(muted),
-                            ),
+                        div()
+                            .text_size(px(13.0))
+                            .font_semibold()
+                            .text_color(pal.text_secondary)
+                            .child("Log"),
                     )
                     .child(
-                        clickable_button("theme-toggle", false)
-                            .label(theme_label)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.toggle_theme(window, cx);
-                            })),
+                        div()
+                            .id("copy-log-btn")
+                            .h(px(28.0))
+                            .px(px(10.0))
+                            .rounded(px(8.0))
+                            .flex()
+                            .items_center()
+                            .text_size(px(12.0))
+                            .font_medium()
+                            .text_color(if self.log_copied {
+                                pal.success
+                            } else {
+                                pal.text_muted
+                            })
+                            .when(has_logs, |el| {
+                                el.cursor_pointer()
+                                    .hover(|s| s.bg(pal.btn_bg).text_color(pal.text))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.copy_log(cx);
+                                    }))
+                            })
+                            .child(copy_label),
                     ),
             )
-            // Tool / Keys / Output rows
+            .child(
+                div()
+                    .h(px(190.0))
+                    .w_full()
+                    .rounded(px(10.0))
+                    .bg(pal.log_bg)
+                    .border_1()
+                    .border_color(pal.divider)
+                    .p(px(4.0))
+                    .child(
+                        Textarea::new(&self.log_input)
+                            .font_family(MONO_FONT_FAMILY)
+                            .text_size(px(12.0))
+                            .line_height(px(18.0))
+                            .text_color(pal.text_muted)
+                            .appearance(false)
+                            .readonly(true)
+                            .h_full(),
+                    ),
+            )
+    }
+
+    fn render_run_file_card(&self, pal: &UiPalette, failed: bool) -> Div {
+        let mut card = v_flex()
+            .w_full()
+            .rounded(px(14.0))
+            .bg(pal.card_bg)
+            .border_1()
+            .border_color(pal.border)
+            .overflow_hidden();
+
+        let count = self.last_run_entries.len();
+        for (idx, entry) in self.last_run_entries.iter().enumerate() {
+            let is_last = idx + 1 == count;
+            let (icon_path, icon_color, status_text, status_color, row_bg) =
+                if entry.is_skipped_update {
+                    (
+                        ICON_MINUS_CIRCLE,
+                        pal.text_muted,
+                        "Skipped",
+                        pal.text_muted,
+                        None,
+                    )
+                } else if failed {
+                    let is_active = (entry.kind == NspKind::Base && self.current_stage == 1)
+                        || (entry.kind == NspKind::Update && self.current_stage == 2)
+                        || (entry.kind == NspKind::Dlc && self.current_stage == 3)
+                        || self.current_stage == 0;
+                    if is_active {
+                        (
+                            ICON_X_CIRCLE,
+                            pal.error,
+                            "Failed",
+                            pal.error,
+                            Some(pal.error_card_bg),
+                        )
+                    } else if entry.kind == NspKind::Base && self.current_stage > 1 {
+                        (
+                            ICON_CHECK_CIRCLE,
+                            pal.success,
+                            "Done, kept",
+                            pal.success,
+                            None,
+                        )
+                    } else {
+                        (
+                            ICON_CIRCLE,
+                            pal.text_muted,
+                            "Not started",
+                            pal.text_muted,
+                            None,
+                        )
+                    }
+                } else {
+                    // Extracting
+                    if self.current_stage == 0 {
+                        // Stage 1: Unpacking NSP containers & reading metadata
+                        match self.active_unpack_index {
+                            Some(active) if idx < active => {
+                                (ICON_CHECK_CIRCLE, pal.success, "Unpacked", pal.success, None)
+                            }
+                            Some(active) if idx == active => (
+                                ICON_LOADER,
+                                pal.progress,
+                                "Unpacking…",
+                                pal.text,
+                                Some(pal.row_active_bg),
+                            ),
+                            _ => (ICON_CIRCLE, pal.text_muted, "Waiting", pal.text_muted, None),
+                        }
+                    } else if self.current_stage == 1 || self.current_stage == 2 {
+                        // Stage 2/3: ExeFS & RomFS (base + newest update)
+                        if entry.kind == NspKind::Dlc {
+                            (ICON_CIRCLE, pal.text_muted, "Waiting", pal.text_muted, None)
+                        } else {
+                            (
+                                ICON_LOADER,
+                                pal.progress,
+                                if self.current_stage == 1 {
+                                    "ExeFS…"
+                                } else {
+                                    "RomFS…"
+                                },
+                                pal.text,
+                                Some(pal.row_active_bg),
+                            )
+                        }
+                    } else {
+                        // Stage 4: DLC & cleanup
+                        if entry.kind == NspKind::Dlc {
+                            (
+                                ICON_LOADER,
+                                pal.progress,
+                                "Extracting…",
+                                pal.text,
+                                Some(pal.row_active_bg),
+                            )
+                        } else {
+                            (ICON_CHECK_CIRCLE, pal.success, "Done", pal.success, None)
+                        }
+                    }
+                };
+
+            let tip_file = entry.file_name.clone();
+            let tip_dir = format_display_dir(&entry.path);
+            let tip_pal = *pal;
+            let mut row = h_flex()
+                .id(("run-nsp-row", idx))
+                .w_full()
+                .h(px(46.0))
+                .px(px(16.0))
+                .gap_3()
+                .items_center()
+                .tooltip(move |window, cx| {
+                    build_file_tooltip(tip_file.clone(), tip_dir.clone(), tip_pal, window, cx)
+                });
+            if let Some(bg) = row_bg {
+                row = row.bg(bg);
+            }
+            if !is_last {
+                row = row.border_b_1().border_color(pal.divider);
+            }
+
+            card = card.child(
+                row.child(icon_svg(icon_path, 16.0, icon_color))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(14.0))
+                            .font_medium()
+                            .text_color(if entry.is_skipped_update {
+                                pal.text_muted
+                            } else {
+                                pal.text
+                            })
+                            .truncate()
+                            .child(entry.display_name.clone()),
+                    )
+                    .child(self.render_kind_badge(entry.kind, pal))
+                    .child(
+                        div()
+                            .w(px(64.0))
+                            .text_right()
+                            .text_size(px(13.0))
+                            .text_color(if entry.is_skipped_update {
+                                pal.text_muted
+                            } else {
+                                pal.text_secondary
+                            })
+                            .child(entry.version_label.clone()),
+                    )
+                    .child(
+                        div()
+                            .w(px(110.0))
+                            .text_right()
+                            .text_size(px(12.0))
+                            .font_medium()
+                            .text_color(status_color)
+                            .child(status_text),
+                    ),
+            );
+        }
+
+        card
+    }
+
+    fn render_ready_body(
+        &self,
+        pal: &UiPalette,
+        entries: &[NspEntryMeta],
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let output_entity = self.output_input.clone();
+        let output_raw = self.output_input.read(cx).value().trim().to_string();
+        let tool_raw = self.tool_input.read(cx).value().trim().to_string();
+        let keys_raw = self.keys_input.read(cx).value().trim().to_string();
+
+        let tool_ok = !tool_raw.is_empty() && expand_user_path(&tool_raw).is_file();
+        let keys_ok = !keys_raw.is_empty() && expand_user_path(&keys_raw).is_file();
+        let tools_ready = tool_ok && keys_ok;
+
+        let tool_name = if tool_ok {
+            expand_user_path(&tool_raw)
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "nstool".to_string())
+        } else {
+            "nstool missing".to_string()
+        };
+        let tools_summary = if tools_ready {
+            format!("Tools ready · {tool_name} · prod.keys found")
+        } else if !tool_ok && !keys_ok {
+            "Setup needed · NSTool and prod.keys not configured".to_string()
+        } else if !tool_ok {
+            "Setup needed · NSTool executable not found".to_string()
+        } else {
+            "Setup needed · prod.keys not found".to_string()
+        };
+
+        // Folder status line
+        let (folder_ok, folder_msg) = if output_raw.is_empty() {
+            (false, "Choose a new or empty output folder".to_string())
+        } else {
+            let p = expand_user_path(&output_raw);
+            if !p.exists() {
+                (true, "New folder, will be created".to_string())
+            } else if p.is_dir() {
+                let is_empty = fs::read_dir(&p)
+                    .map(|mut it| it.next().is_none())
+                    .unwrap_or(false);
+                if is_empty {
+                    (true, "Empty folder, ready".to_string())
+                } else {
+                    match check_resumable(&p, &self.nsp_paths) {
+                        ResumeStatus::Resumable => (
+                            true,
+                            "Checkpoint found — will resume from where it stopped".to_string(),
+                        ),
+                        ResumeStatus::DifferentInputs => (
+                            false,
+                            "Incomplete extraction for different NSP files — choose an empty folder"
+                                .to_string(),
+                        ),
+                        ResumeStatus::None => (
+                            false,
+                            "Folder is not empty — choose an empty folder".to_string(),
+                        ),
+                    }
+                }
+            } else {
+                (false, "Path exists and is not a folder".to_string())
+            }
+        };
+
+        // Summary below file card
+        let base_count = entries.iter().filter(|e| e.kind == NspKind::Base).count();
+        let upd_count = entries.iter().filter(|e| e.kind == NspKind::Update).count();
+        let dlc_count = entries.iter().filter(|e| e.kind == NspKind::Dlc).count();
+        let newest_upd_ver = entries
+            .iter()
+            .find(|e| e.is_newest_update)
+            .map(|e| e.version_label.clone());
+
+        let files_summary = if entries.is_empty() {
+            "Add base game, updates, and DLC .nsp files together".to_string()
+        } else {
+            let mut parts = Vec::new();
+            if base_count > 0 {
+                parts.push(if base_count == 1 {
+                    "1 base game".to_string()
+                } else {
+                    format!("{base_count} base games")
+                });
+            }
+            if upd_count > 0 {
+                if let Some(ver) = newest_upd_ver {
+                    if upd_count > 1 {
+                        parts.push(format!("{upd_count} updates, {ver} will be applied"));
+                    } else {
+                        parts.push(format!("1 update ({ver}) will be applied"));
+                    }
+                } else {
+                    parts.push(format!("{upd_count} updates"));
+                }
+            }
+            if dlc_count > 0 {
+                parts.push(format!("{dlc_count} DLC, kept in its own folder"));
+            }
+            if parts.is_empty() {
+                format!(
+                    "{} {} queued",
+                    entries.len(),
+                    if entries.len() == 1 { "file" } else { "files" }
+                )
+            } else {
+                parts.join(" · ")
+            }
+        };
+
+        // File rows
+        let mut rows_col = v_flex().w_full();
+        for (idx, entry) in entries.iter().enumerate() {
+            let (status_text, status_is_ok) = match entry.kind {
+                NspKind::Base => ("Extracted first", false),
+                NspKind::Update if entry.is_newest_update => ("Newest, applied", true),
+                NspKind::Update if entry.is_skipped_update => ("Older, skipped", false),
+                NspKind::Update => ("Applied on base", false),
+                NspKind::Dlc => ("Saved separately", false),
+                NspKind::Unknown => ("Queued", false),
+            };
+
+            let tip_file = entry.file_name.clone();
+            let tip_dir = format_display_dir(&entry.path);
+            let tip_pal = *pal;
+            rows_col = rows_col.child(
+                h_flex()
+                    .id(("nsp-row", idx))
+                    .w_full()
+                    .min_h(px(54.0))
+                    .px(px(16.0))
+                    .py(px(8.0))
+                    .gap_3()
+                    .items_center()
+                    .border_b_1()
+                    .border_color(pal.divider)
+                    .tooltip(move |window, cx| {
+                        build_file_tooltip(tip_file.clone(), tip_dir.clone(), tip_pal, window, cx)
+                    })
+                    .child(
+                        div()
+                            .size(px(32.0))
+                            .rounded(px(8.0))
+                            .bg(pal.btn_bg)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .flex_shrink_0()
+                            .child(icon_svg(ICON_FILE, 16.0, pal.text_muted)),
+                    )
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .text_size(px(14.0))
+                                    .font_medium()
+                                    .text_color(pal.text)
+                                    .truncate()
+                                    .child(entry.display_name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .font_family(MONO_FONT_FAMILY)
+                                    .text_size(px(12.0))
+                                    .text_color(pal.text_muted)
+                                    .truncate()
+                                    .child(entry.file_name.clone()),
+                            ),
+                    )
+                    .child(self.render_kind_badge(entry.kind, pal))
+                    .child(
+                        div()
+                            .w(px(60.0))
+                            .text_right()
+                            .text_size(px(13.0))
+                            .text_color(pal.text_secondary)
+                            .flex_shrink_0()
+                            .child(entry.version_label.clone()),
+                    )
+                    .child(
+                        div()
+                            .w(px(62.0))
+                            .text_right()
+                            .text_size(px(13.0))
+                            .text_color(pal.text_muted)
+                            .flex_shrink_0()
+                            .child(format_bytes(entry.size_bytes)),
+                    )
+                    .child(
+                        h_flex()
+                            .w(px(124.0))
+                            .gap_1()
+                            .items_center()
+                            .flex_shrink_0()
+                            .when(status_is_ok, |el| {
+                                el.child(icon_svg(ICON_CHECK, 12.0, pal.success))
+                            })
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(if status_is_ok {
+                                        pal.success
+                                    } else {
+                                        pal.text_muted
+                                    })
+                                    .truncate()
+                                    .child(status_text),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id(("remove-nsp", idx))
+                            .size(px(30.0))
+                            .rounded(px(8.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .flex_shrink_0()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(pal.btn_bg))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.remove_nsp_path(idx, cx);
+                            }))
+                            .child(icon_svg(ICON_X, 14.0, pal.text_muted)),
+                    ),
+            );
+        }
+
+        let drop_label = if entries.is_empty() {
+            "Drop .nsp files here, or click Add files"
+        } else {
+            "Drop more .nsp files here"
+        };
+
+        let is_resumable = !output_raw.is_empty()
+            && check_resumable(&expand_user_path(&output_raw), &self.nsp_paths)
+                == ResumeStatus::Resumable;
+        let show_banner = self.show_resume_banner && is_resumable && !entries.is_empty();
+        let banner_tip = output_raw.clone();
+        let banner_tip_pal = *pal;
+        let banner_summary = format!(
+            "{} {} · {}",
+            entries.len(),
+            if entries.len() == 1 { "file" } else { "files" },
+            output_raw
+        );
+
+        v_flex()
+            .w_full()
+            .min_h_full()
+            .gap(px(18.0))
+            .px(px(32.0))
+            .py(px(18.0))
+            // Subtitle
+            .child(div().text_size(px(13.0)).text_color(pal.text_muted).child(
+                "Merge a base game, its updates and DLC into one folder. The newest update wins.",
+            ))
+            // Inline resume banner (shown when a previous session was restored on startup)
+            .when(show_banner, |el| {
+                el.child(
+                    h_flex()
+                        .id("resume-banner")
+                        .w_full()
+                        .items_center()
+                        .gap(px(12.0))
+                        .px(px(14.0))
+                        .py(px(10.0))
+                        .rounded(px(12.0))
+                        .bg(pal.chrome_bg)
+                        .border_1()
+                        .border_color(pal.input_border)
+                        .tooltip(move |window, cx| {
+                            build_path_tooltip(
+                                "Resumable output folder",
+                                banner_tip.clone(),
+                                banner_tip_pal,
+                                window,
+                                cx,
+                            )
+                        })
+                        .child(icon_svg(ICON_INFO, 16.0, pal.progress))
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .text_size(px(13.0))
+                                        .font_semibold()
+                                        .text_color(pal.text)
+                                        .child("Unfinished extraction found"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .text_color(pal.text_muted)
+                                        .truncate()
+                                        .child(banner_summary),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("banner-start-new-btn")
+                                .h(px(32.0))
+                                .px(px(12.0))
+                                .rounded(px(8.0))
+                                .bg(pal.btn_bg)
+                                .border_1()
+                                .border_color(pal.input_border)
+                                .flex()
+                                .items_center()
+                                .text_size(px(12.0))
+                                .font_medium()
+                                .text_color(pal.text_secondary)
+                                .flex_shrink_0()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(pal.btn_hover).text_color(pal.text))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.discard_resume_session(window, cx);
+                                }))
+                                .child("Start new"),
+                        )
+                        .child(
+                            div()
+                                .id("banner-resume-btn")
+                                .h(px(32.0))
+                                .px(px(14.0))
+                                .rounded(px(8.0))
+                                .bg(pal.accent)
+                                .flex()
+                                .items_center()
+                                .text_size(px(12.0))
+                                .font_semibold()
+                                .text_color(pal.accent_fg)
+                                .flex_shrink_0()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(pal.accent_hover))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.start_extraction(window, cx);
+                                }))
+                                .child("Resume"),
+                        ),
+                )
+            })
+            // Step 1: Game files
             .child(
                 v_flex()
-                    .flex_shrink_0()
-                    .gap_2()
+                    .gap(px(10.0))
                     .child(
                         h_flex()
-                            .gap_2()
                             .items_center()
+                            .gap(px(10.0))
                             .child(
-                                Label::new("NSTool executable")
-                                    .w(px(155.0))
-                                    .whitespace_nowrap(),
+                                div()
+                                    .size(px(22.0))
+                                    .rounded_full()
+                                    .bg(pal.step_bg)
+                                    .text_size(px(12.0))
+                                    .font_semibold()
+                                    .text_color(pal.text)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .flex_shrink_0()
+                                    .child("1"),
                             )
                             .child(
                                 div()
                                     .flex_1()
-                                    .child(Input::new(&self.tool_input).disabled(running)),
+                                    .text_size(px(15.0))
+                                    .font_semibold()
+                                    .text_color(pal.text)
+                                    .child("Game files"),
                             )
                             .child(
-                                clickable_button("browse-tool", running)
-                                    .label("Browse…")
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.browse_path(
-                                            tool_entity.clone(),
-                                            false,
-                                            true,
-                                            "Select NSTool executable",
-                                            window,
-                                            cx,
-                                        );
-                                    })),
+                                h_flex()
+                                    .id("add-nsps-btn")
+                                    .h(px(34.0))
+                                    .px(px(13.0))
+                                    .gap(px(6.0))
+                                    .items_center()
+                                    .rounded(px(8.0))
+                                    .bg(pal.btn_bg)
+                                    .border_1()
+                                    .border_color(pal.input_border)
+                                    .text_size(px(13.0))
+                                    .font_medium()
+                                    .text_color(pal.text)
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(pal.btn_hover))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.add_nsp_files(window, cx);
+                                    }))
+                                    .child(icon_svg(ICON_PLUS, 14.0, pal.text))
+                                    .child("Add files"),
+                            )
+                            .child(
+                                h_flex()
+                                    .id("paste-paths-btn")
+                                    .h(px(34.0))
+                                    .px(px(13.0))
+                                    .gap(px(6.0))
+                                    .items_center()
+                                    .rounded(px(8.0))
+                                    .bg(pal.btn_bg)
+                                    .border_1()
+                                    .border_color(pal.input_border)
+                                    .text_size(px(13.0))
+                                    .font_medium()
+                                    .text_color(pal.text)
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(pal.btn_hover))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_paste_dialog(window, cx);
+                                    }))
+                                    .child(icon_svg(ICON_CLIPBOARD, 14.0, pal.text))
+                                    .child("Paste paths"),
+                            )
+                            .child(
+                                div()
+                                    .id("clear-list-btn")
+                                    .h(px(34.0))
+                                    .px(px(10.0))
+                                    .rounded(px(8.0))
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(13.0))
+                                    .font_medium()
+                                    .text_color(pal.text_muted)
+                                    .when(!entries.is_empty(), |el| {
+                                        el.cursor_pointer()
+                                            .hover(|s| s.bg(pal.btn_bg).text_color(pal.text))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.clear_paths(cx);
+                                            }))
+                                    })
+                                    .child("Clear"),
+                            ),
+                    )
+                    // Card with file rows + dropzone
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .rounded(px(14.0))
+                            .bg(pal.card_bg)
+                            .border_1()
+                            .border_color(pal.border)
+                            .overflow_hidden()
+                            .on_drop(cx.listener(|this, dropped: &ExternalPaths, _, cx| {
+                                if !this.running {
+                                    this.push_nsp_paths(dropped.paths().iter().cloned(), cx);
+                                }
+                            }))
+                            .when(!entries.is_empty(), |card| {
+                                card.child(
+                                    div()
+                                        .max_h(px(230.0))
+                                        .overflow_y_scrollbar()
+                                        .id("nsp-list-scroll")
+                                        .child(rows_col),
+                                )
+                            })
+                            .child(
+                                h_flex()
+                                    .id("drop-zone")
+                                    .h(px(if entries.is_empty() { 76.0 } else { 48.0 }))
+                                    .m(px(8.0))
+                                    .gap(px(8.0))
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(px(10.0))
+                                    .border_1()
+                                    .border_dashed()
+                                    .border_color(pal.dashed_border)
+                                    .text_size(px(13.0))
+                                    .text_color(pal.text_muted)
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(pal.btn_bg).text_color(pal.text_secondary))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.add_nsp_files(window, cx);
+                                    }))
+                                    .child(icon_svg(ICON_DOWNLOAD, 15.0, pal.text_muted))
+                                    .child(drop_label),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(pal.text_muted)
+                            .child(files_summary),
+                    ),
+            )
+            // Step 2: Output folder
+            .child(
+                v_flex()
+                    .gap(px(8.0))
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap(px(10.0))
+                            .child(
+                                div()
+                                    .size(px(22.0))
+                                    .rounded_full()
+                                    .bg(pal.step_bg)
+                                    .text_size(px(12.0))
+                                    .font_semibold()
+                                    .text_color(pal.text)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .flex_shrink_0()
+                                    .child("2"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(15.0))
+                                    .font_semibold()
+                                    .text_color(pal.text)
+                                    .child("Output folder"),
                             ),
                     )
                     .child(
                         h_flex()
-                            .gap_2()
+                            .gap(px(10.0))
                             .items_center()
-                            .child(
-                                Label::new("prod.keys")
-                                    .w(px(155.0))
-                                    .whitespace_nowrap(),
-                            )
                             .child(
                                 div()
                                     .flex_1()
-                                    .child(Input::new(&self.keys_input).disabled(running)),
-                            )
-                            .child(
-                                clickable_button("browse-keys", running)
-                                    .label("Browse…")
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.browse_path(
-                                            keys_entity.clone(),
-                                            false,
-                                            true,
-                                            "Select prod.keys",
-                                            window,
-                                            cx,
-                                        );
-                                    })),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .items_center()
-                            .child(
-                                Label::new("Output folder")
-                                    .w(px(155.0))
-                                    .whitespace_nowrap(),
+                                    .min_w_0()
+                                    .child(Input::new(&self.output_input)),
                             )
                             .child(
                                 div()
-                                    .flex_1()
-                                    .child(Input::new(&self.output_input).disabled(running)),
-                            )
-                            .child(
-                                clickable_button("browse-output", running)
-                                    .label("Browse…")
+                                    .id("browse-output-btn")
+                                    .h(px(36.0))
+                                    .px(px(16.0))
+                                    .rounded(px(8.0))
+                                    .bg(pal.btn_bg)
+                                    .border_1()
+                                    .border_color(pal.input_border)
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(13.0))
+                                    .font_medium()
+                                    .text_color(pal.text)
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(pal.btn_hover))
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.browse_path(
                                             output_entity.clone(),
@@ -722,244 +1963,955 @@ impl Render for UnpackerApp {
                                             window,
                                             cx,
                                         );
-                                    })),
+                                    }))
+                                    .child("Browse"),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(icon_svg(
+                                if folder_ok { ICON_CHECK } else { ICON_INFO },
+                                13.0,
+                                if folder_ok {
+                                    pal.success
+                                } else if output_raw.is_empty() {
+                                    pal.text_muted
+                                } else {
+                                    pal.warn
+                                },
+                            ))
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(if folder_ok {
+                                        pal.success
+                                    } else if output_raw.is_empty() {
+                                        pal.text_muted
+                                    } else {
+                                        pal.warn
+                                    })
+                                    .child(folder_msg),
                             ),
                     ),
             )
-            // NSP file list
-            .child({
-                let count = self.nsp_paths.len();
-                let header_label = if count == 0 {
-                    "NSP files".to_string()
-                } else {
-                    format!("NSP files ({count})")
-                };
-                let border = cx.theme().border;
-                let list_bg = cx.theme().secondary;
+            // Compact Tools bar
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .gap(px(10.0))
+                    .px(px(14.0))
+                    .py(px(8.0))
+                    .rounded(px(12.0))
+                    .bg(pal.chrome_bg)
+                    .border_1()
+                    .border_color(pal.divider)
+                    .child(icon_svg(
+                        if tools_ready { ICON_CHECK } else { ICON_ALERT },
+                        14.0,
+                        if tools_ready { pal.success } else { pal.warn },
+                    ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(12.0))
+                            .text_color(if tools_ready {
+                                pal.text_muted
+                            } else {
+                                pal.warn
+                            })
+                            .truncate()
+                            .child(tools_summary),
+                    )
+                    .child(
+                        div()
+                            .id("change-tools-btn")
+                            .h(px(30.0))
+                            .px(px(12.0))
+                            .rounded(px(8.0))
+                            .border_1()
+                            .border_color(pal.input_border)
+                            .flex()
+                            .items_center()
+                            .text_size(px(12.0))
+                            .font_medium()
+                            .text_color(pal.text_secondary)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(pal.btn_bg).text_color(pal.text))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_tools_dialog(window, cx);
+                            }))
+                            .child("Change tools"),
+                    ),
+            )
+            // Log
+            .child(self.render_log_section(pal, cx))
+    }
 
-                let list_content = if self.nsp_paths.is_empty() {
-                    v_flex()
-                        .size_full()
+    fn render_extracting_body(&self, pal: &UiPalette, cx: &mut Context<Self>) -> Div {
+        let pct_width = if self.indeterminate {
+            0.22
+        } else {
+            (self.progress_value / 100.0).clamp(0.02, 1.0)
+        };
+        let out_display = self
+            .last_output_dir
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
+        let out_tip = out_display.clone();
+        let out_tip_pal = *pal;
+
+        v_flex()
+            .w_full()
+            .min_h_full()
+            .gap(px(18.0))
+            .px(px(32.0))
+            .py(px(18.0))
+            .child(div().text_size(px(13.0)).text_color(pal.text_muted).child(
+                "Merge a base game, its updates and DLC into one folder. The newest update wins.",
+            ))
+            // Progress card
+            .child(
+                v_flex()
+                    .w_full()
+                    .p(px(20.0))
+                    .gap(px(14.0))
+                    .rounded(px(14.0))
+                    .bg(pal.card_bg)
+                    .border_1()
+                    .border_color(pal.border)
+                    .child(
+                        h_flex()
+                            .items_baseline()
+                            .justify_between()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(px(16.0))
+                                    .font_semibold()
+                                    .text_color(pal.text)
+                                    .truncate()
+                                    .child(self.stage_title.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(22.0))
+                                    .font_semibold()
+                                    .text_color(pal.text)
+                                    .child(self.percent_text.clone()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(8.0))
+                            .rounded(px(4.0))
+                            .bg(pal.track_bg)
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .h_full()
+                                    .w(relative(pct_width))
+                                    .rounded(px(4.0))
+                                    .bg(pal.progress),
+                            ),
+                    )
+                    .child(self.render_stage_bars(pal, None, false)),
+            )
+            // Compact file status card
+            .when(!self.last_run_entries.is_empty(), |el| {
+                el.child(self.render_run_file_card(pal, false))
+            })
+            // Output path strip
+            .child(
+                h_flex()
+                    .id("extracting-output-strip")
+                    .w_full()
+                    .h(px(44.0))
+                    .px(px(14.0))
+                    .gap(px(10.0))
+                    .items_center()
+                    .rounded(px(12.0))
+                    .bg(pal.chrome_bg)
+                    .border_1()
+                    .border_color(pal.divider)
+                    .tooltip(move |window, cx| {
+                        build_path_tooltip("Output folder", out_tip.clone(), out_tip_pal, window, cx)
+                    })
+                    .child(icon_svg(ICON_FOLDER, 14.0, pal.text_muted))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .font_family(MONO_FONT_FAMILY)
+                            .text_size(px(12.0))
+                            .text_color(pal.text_secondary)
+                            .truncate()
+                            .child(out_display),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(pal.text_muted)
+                            .flex_shrink_0()
+                            .child("Working files kept if cancelled"),
+                    ),
+            )
+            .child(self.render_log_section(pal, cx))
+    }
+
+    fn render_finished_body(&self, pal: &UiPalette, cx: &mut Context<Self>) -> Div {
+        let file_count = self.last_run_entries.len().max(1);
+        let summary = format!(
+            "{} {} extracted in {}",
+            file_count,
+            if file_count == 1 { "file" } else { "files" },
+            format_duration_secs(self.elapsed_secs)
+        );
+
+        let mut output_card = v_flex()
+            .w_full()
+            .rounded(px(14.0))
+            .bg(pal.card_bg)
+            .border_1()
+            .border_color(pal.border)
+            .overflow_hidden();
+
+        let item_count = self.output_items.len();
+        for (idx, item) in self.output_items.iter().enumerate() {
+            let is_last = idx + 1 == item_count;
+            let open_path = item.path.clone();
+            let copy_path = item.path.display().to_string();
+            let icon_color = if item.is_dlc { pal.dlc_fg } else { pal.base_fg };
+
+            let mut row = h_flex()
+                .w_full()
+                .min_h(px(64.0))
+                .px(px(16.0))
+                .py(px(10.0))
+                .gap_3()
+                .items_center();
+            if !is_last {
+                row = row.border_b_1().border_color(pal.divider);
+            }
+
+            output_card = output_card.child(
+                row.child(
+                    div()
+                        .size(px(36.0))
+                        .rounded(px(10.0))
+                        .bg(pal.btn_bg)
+                        .flex()
                         .items_center()
                         .justify_center()
-                        .p_4()
+                        .flex_shrink_0()
+                        .child(icon_svg(ICON_FOLDER, 18.0, icon_color)),
+                )
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
                         .child(
-                            Label::new(
-                                "No NSP files added yet. Click Add NSP files…, Paste paths…, or drop .nsp files here.",
-                            )
-                            .text_sm()
-                            .text_color(muted),
+                            h_flex()
+                                .gap_1()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .text_size(px(14.0))
+                                        .font_medium()
+                                        .text_color(pal.text)
+                                        .child(item.title.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(13.0))
+                                        .text_color(pal.text_muted)
+                                        .child(format!("· {}", item.subtitle)),
+                                ),
                         )
-                } else {
-                    let mut rows = v_flex().w_full();
-                    for (idx, path) in self.nsp_paths.iter().enumerate() {
-                        let file_name = path
-                            .file_name()
-                            .map(|s| s.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| path.display().to_string());
-                        let parent_dir = path
-                            .parent()
-                            .map(|p| p.display().to_string())
-                            .unwrap_or_default();
-                        let is_last = idx + 1 == count;
+                        .child(
+                            div()
+                                .font_family(MONO_FONT_FAMILY)
+                                .text_size(px(12.0))
+                                .text_color(pal.text_muted)
+                                .truncate()
+                                .child(copy_path.clone()),
+                        ),
+                )
+                .child(
+                    div()
+                        .id(("open-output-row", idx))
+                        .h(px(34.0))
+                        .px(px(14.0))
+                        .rounded(px(8.0))
+                        .bg(pal.btn_bg)
+                        .border_1()
+                        .border_color(pal.input_border)
+                        .flex()
+                        .items_center()
+                        .text_size(px(13.0))
+                        .font_medium()
+                        .text_color(pal.text)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(pal.btn_hover))
+                        .on_click(move |_, _, _| {
+                            open_in_file_manager(&open_path);
+                        })
+                        .child("Open"),
+                )
+                .child(
+                    div()
+                        .id(("copy-output-row", idx))
+                        .size(px(34.0))
+                        .rounded(px(8.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(pal.btn_bg))
+                        .on_click(move |_, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(copy_path.clone()));
+                        })
+                        .child(icon_svg(ICON_COPY, 15.0, pal.text_muted)),
+                ),
+            );
+        }
 
-                        let mut row = h_flex()
-                            .id(("nsp-row", idx))
-                            .w_full()
-                            .px_2p5()
-                            .py_1()
-                            .gap_2()
+        v_flex()
+            .w_full()
+            .min_h_full()
+            .gap(px(18.0))
+            .px(px(32.0))
+            .py(px(18.0))
+            // Success hero card
+            .child(
+                v_flex()
+                    .w_full()
+                    .p(px(20.0))
+                    .gap(px(14.0))
+                    .rounded(px(14.0))
+                    .bg(pal.success_card_bg)
+                    .border_1()
+                    .border_color(pal.success_card_border)
+                    .child(
+                        h_flex()
                             .items_center()
-                            .justify_between();
-                        if !is_last {
-                            row = row.border_b_1().border_color(border);
-                        }
-
-                        rows = rows.child(
-                            row.child(
+                            .gap_4()
+                            .child(
+                                div()
+                                    .size(px(46.0))
+                                    .rounded_full()
+                                    .bg(pal.success_circle_bg)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .flex_shrink_0()
+                                    .child(icon_svg(ICON_CHECK, 22.0, pal.success)),
+                            )
+                            .child(
                                 v_flex()
                                     .flex_1()
                                     .min_w_0()
                                     .child(
-                                        Label::new(file_name)
-                                            .id(("nsp-name", idx))
-                                            .text_xs()
-                                            .font_medium(),
+                                        div()
+                                            .text_size(px(20.0))
+                                            .font_semibold()
+                                            .text_color(pal.text)
+                                            .child("Extraction complete"),
                                     )
                                     .child(
-                                        Label::new(parent_dir)
-                                            .id(("nsp-dir", idx))
-                                            .text_size(px(11.0))
-                                            .text_color(muted),
+                                        div()
+                                            .text_size(px(13.0))
+                                            .text_color(pal.success_sub)
+                                            .child(summary),
+                                    ),
+                            ),
+                    )
+                    .child(div().w_full().h(px(8.0)).rounded(px(4.0)).bg(pal.success))
+                    .child(self.render_stage_bars(pal, None, true)),
+            )
+            // Output section
+            .child(
+                v_flex()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .text_size(px(15.0))
+                            .font_semibold()
+                            .text_color(pal.text)
+                            .child("Output"),
+                    )
+                    .child(output_card)
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .child(icon_svg(ICON_INFO, 14.0, pal.text_muted))
+                            .child(
+                                div().text_size(px(12.0)).text_color(pal.text_muted).child(
+                                    "Temporary working files were cleaned up automatically.",
+                                ),
+                            ),
+                    ),
+            )
+            .child(self.render_log_section(pal, cx))
+    }
+
+    fn render_failed_body(&self, pal: &UiPalette, cx: &mut Context<Self>) -> Div {
+        let was_cancelled = self.cancelled.load(Ordering::SeqCst);
+        let heading = if was_cancelled {
+            "Extraction cancelled"
+        } else {
+            "Extraction failed"
+        };
+
+        v_flex()
+            .w_full()
+            .min_h_full()
+            .gap(px(18.0))
+            .px(px(32.0))
+            .py(px(18.0))
+            // Error card
+            .child(
+                v_flex()
+                    .w_full()
+                    .p(px(20.0))
+                    .gap(px(14.0))
+                    .rounded(px(14.0))
+                    .bg(pal.error_card_bg)
+                    .border_1()
+                    .border_color(pal.error_card_border)
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_4()
+                            .child(
+                                div()
+                                    .size(px(46.0))
+                                    .rounded_full()
+                                    .bg(pal.error_circle_bg)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .flex_shrink_0()
+                                    .child(icon_svg(ICON_X, 22.0, pal.error)),
+                            )
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .text_size(px(20.0))
+                                            .font_semibold()
+                                            .text_color(pal.text)
+                                            .child(heading),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(13.0))
+                                            .text_color(pal.error_sub)
+                                            .child("Nothing was deleted. Working files were kept."),
+                                    ),
+                            ),
+                    )
+                    .child(self.render_stage_bars(pal, self.failed_stage, false))
+                    .when(!self.last_error.is_empty(), |card| {
+                        card.child(
+                            div()
+                                .w_full()
+                                .pt(px(12.0))
+                                .border_t_1()
+                                .border_color(pal.error_divider)
+                                .text_size(px(13.0))
+                                .text_color(pal.error_body)
+                                .child(self.last_error.clone()),
+                        )
+                    }),
+            )
+            .when(!self.last_run_entries.is_empty(), |el| {
+                el.child(self.render_run_file_card(pal, true))
+            })
+            .child(self.render_log_section(pal, cx))
+    }
+
+    fn render_footer(
+        &self,
+        pal: &UiPalette,
+        entries: &[NspEntryMeta],
+        radii: Corners<Pixels>,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let top_row =
+            match self.screen {
+                AppScreen::Ready => {
+                    let total_bytes: u64 = entries.iter().map(|e| e.size_bytes).sum();
+                    let count = entries.len();
+                    let left_title = if count == 0 {
+                        "No files selected".to_string()
+                    } else {
+                        format!(
+                            "{count} {} · {}",
+                            if count == 1 { "file" } else { "files" },
+                            format_bytes(total_bytes)
+                        )
+                    };
+                    let left_sub = if count == 0 {
+                        "Add .nsp files and an output folder to start".to_string()
+                    } else {
+                        "Newest update merged with base · DLC saved separately".to_string()
+                    };
+                    let can_extract = !entries.is_empty() && !self.running;
+                    let output_raw = self.output_input.read(cx).value().trim().to_string();
+                    let is_resumable = !output_raw.is_empty()
+                        && check_resumable(&expand_user_path(&output_raw), &self.nsp_paths)
+                            == ResumeStatus::Resumable;
+                    let cta_label = if is_resumable { "Resume" } else { "Extract" };
+
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .gap_4()
+                        .px(px(32.0))
+                        .pt(px(14.0))
+                        .pb(px(8.0))
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .text_size(px(14.0))
+                                        .font_semibold()
+                                        .text_color(pal.text)
+                                        .child(left_title),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .text_color(pal.text_muted)
+                                        .child(left_sub),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .id("extract-cta")
+                                .h(px(42.0))
+                                .px(px(26.0))
+                                .gap(px(8.0))
+                                .items_center()
+                                .rounded(px(10.0))
+                                .bg(if can_extract { pal.accent } else { pal.step_bg })
+                                .text_color(if can_extract {
+                                    pal.accent_fg
+                                } else {
+                                    pal.text_muted
+                                })
+                                .text_size(px(14.0))
+                                .font_semibold()
+                                .when(can_extract, |btn| {
+                                    btn.cursor_pointer()
+                                        .hover(|s| s.bg(pal.accent_hover))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.start_extraction(window, cx);
+                                        }))
+                                })
+                                .child(cta_label)
+                                .child(icon_svg(
+                                    ICON_ARROW_RIGHT,
+                                    15.0,
+                                    if can_extract {
+                                        pal.accent_fg
+                                    } else {
+                                        pal.text_muted
+                                    },
+                                )),
+                        )
+                }
+                AppScreen::Extracting => {
+                    let stage_num = (self.current_stage + 1).min(4);
+                    let left_title = format!("Stage {stage_num} of 4");
+                    let left_sub = if self.stage_detail.is_empty() {
+                        "Percentage counts finished files in the current stage".to_string()
+                    } else {
+                        self.stage_detail.clone()
+                    };
+
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .gap_3()
+                        .px(px(32.0))
+                        .pt(px(14.0))
+                        .pb(px(8.0))
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .text_size(px(14.0))
+                                        .font_semibold()
+                                        .text_color(pal.text)
+                                        .child(left_title),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .line_height(px(16.0))
+                                        .text_color(pal.text_muted)
+                                        .child(wrappable_path(&left_sub)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("cancel-cta")
+                                .h(px(42.0))
+                                .px(px(20.0))
+                                .rounded(px(10.0))
+                                .bg(pal.btn_bg)
+                                .border_1()
+                                .border_color(pal.dashed_border)
+                                .flex()
+                                .items_center()
+                                .text_size(px(14.0))
+                                .font_semibold()
+                                .text_color(pal.text)
+                                .cursor_pointer()
+                                .hover(|s| s.bg(pal.btn_hover))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.cancel_extraction(cx);
+                                }))
+                                .child("Cancel"),
+                        )
+                        .child(
+                            div()
+                                .h(px(42.0))
+                                .px(px(24.0))
+                                .rounded(px(10.0))
+                                .bg(pal.step_bg)
+                                .flex()
+                                .items_center()
+                                .text_size(px(14.0))
+                                .font_semibold()
+                                .text_color(pal.text_secondary)
+                                .child("Extracting…"),
+                        )
+                }
+                AppScreen::Finished => {
+                    let open_dir = self.last_output_dir.clone();
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .gap_3()
+                        .px(px(32.0))
+                        .pt(px(14.0))
+                        .pb(px(8.0))
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .text_size(px(14.0))
+                                        .font_semibold()
+                                        .text_color(pal.text)
+                                        .child(format!(
+                                            "Finished in {}",
+                                            format_duration_secs(self.elapsed_secs)
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .text_color(pal.text_muted)
+                                        .child("All requested RomFS and ExeFS files are ready"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("new-extraction-btn")
+                                .h(px(42.0))
+                                .px(px(20.0))
+                                .rounded(px(10.0))
+                                .bg(pal.btn_bg)
+                                .border_1()
+                                .border_color(pal.dashed_border)
+                                .flex()
+                                .items_center()
+                                .text_size(px(14.0))
+                                .font_semibold()
+                                .text_color(pal.text)
+                                .cursor_pointer()
+                                .hover(|s| s.bg(pal.btn_hover))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.reset_to_ready(true, window, cx);
+                                }))
+                                .child("New extraction"),
+                        )
+                        .child(
+                            h_flex()
+                                .id("open-folder-cta")
+                                .h(px(42.0))
+                                .px(px(24.0))
+                                .gap(px(8.0))
+                                .items_center()
+                                .rounded(px(10.0))
+                                .bg(pal.accent)
+                                .text_color(pal.accent_fg)
+                                .text_size(px(14.0))
+                                .font_semibold()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(pal.accent_hover))
+                                .on_click(move |_, _, _| {
+                                    if let Some(ref dir) = open_dir {
+                                        open_in_file_manager(dir);
+                                    }
+                                })
+                                .child(icon_svg(ICON_FOLDER, 15.0, pal.accent_fg))
+                                .child("Open folder"),
+                        )
+                }
+                AppScreen::Failed => {
+                    let out_sub = self
+                        .last_output_dir
+                        .as_ref()
+                        .map(|p| format!("Output: {}", p.display()))
+                        .unwrap_or_default();
+                    let can_resume = self
+                        .last_output_dir
+                        .as_ref()
+                        .map(|p| check_resumable(p, &self.nsp_paths) == ResumeStatus::Resumable)
+                        .unwrap_or(false);
+                    let retry_label = if can_resume { "Resume" } else { "Retry" };
+
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .gap_3()
+                        .px(px(32.0))
+                        .pt(px(14.0))
+                        .pb(px(8.0))
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .text_size(px(14.0))
+                                        .font_semibold()
+                                        .text_color(pal.text)
+                                        .child(format!(
+                                            "Stopped after {}",
+                                            format_duration_secs(self.elapsed_secs)
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .text_color(pal.text_muted)
+                                        .truncate()
+                                        .child(out_sub),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("back-to-files-btn")
+                                .h(px(42.0))
+                                .px(px(14.0))
+                                .rounded(px(10.0))
+                                .flex()
+                                .items_center()
+                                .text_size(px(14.0))
+                                .font_medium()
+                                .text_color(pal.text_secondary)
+                                .cursor_pointer()
+                                .hover(|s| s.bg(pal.btn_bg).text_color(pal.text))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.reset_to_ready(false, window, cx);
+                                }))
+                                .child("Back to files"),
+                        )
+                        .child(
+                            div()
+                                .id("failed-change-tools-btn")
+                                .h(px(42.0))
+                                .px(px(18.0))
+                                .rounded(px(10.0))
+                                .bg(pal.btn_bg)
+                                .border_1()
+                                .border_color(pal.dashed_border)
+                                .flex()
+                                .items_center()
+                                .text_size(px(14.0))
+                                .font_semibold()
+                                .text_color(pal.text)
+                                .cursor_pointer()
+                                .hover(|s| s.bg(pal.btn_hover))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_tools_dialog(window, cx);
+                                }))
+                                .child("Change tools"),
+                        )
+                        .child(
+                            div()
+                                .id("retry-cta")
+                                .h(px(42.0))
+                                .px(px(26.0))
+                                .rounded(px(10.0))
+                                .bg(pal.accent)
+                                .flex()
+                                .items_center()
+                                .text_size(px(14.0))
+                                .font_semibold()
+                                .text_color(pal.accent_fg)
+                                .cursor_pointer()
+                                .hover(|s| s.bg(pal.accent_hover))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.start_extraction(window, cx);
+                                }))
+                                .child(retry_label),
+                        )
+                }
+            };
+
+        v_flex()
+            .flex_shrink_0()
+            .w_full()
+            .bg(pal.chrome_bg)
+            .border_t_1()
+            .border_color(pal.divider)
+            .rounded_bl(radii.bottom_left)
+            .rounded_br(radii.bottom_right)
+            .child(top_row)
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .px(px(32.0))
+                    .pb(px(10.0))
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(pal.text_muted)
+                            .child(format!("v{APP_VERSION} · {NSTOOL_CREDIT}")),
+                    )
+                    .child(
+                        div()
+                            .id("credits-btn")
+                            .px(px(8.0))
+                            .py(px(4.0))
+                            .rounded(px(6.0))
+                            .text_size(px(12.0))
+                            .font_medium()
+                            .text_color(pal.text_secondary)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(pal.btn_bg).text_color(pal.text))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_credits(window, cx);
+                            }))
+                            .child("Credits and licenses"),
+                    ),
+            )
+    }
+}
+
+impl Render for UnpackerApp {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let pal = UiPalette::for_mode(cx.theme().mode.is_dark());
+        let entries = analyze_nsp_entries(&self.nsp_paths);
+        let titlebar_icon = app_icon_asset(24.0, window.scale_factor());
+        let radii = if window.is_maximized() {
+            Corners::default()
+        } else {
+            window_corner_radii(window, cx)
+        };
+
+        let body = match self.screen {
+            AppScreen::Ready => self.render_ready_body(&pal, &entries, cx),
+            AppScreen::Extracting => self.render_extracting_body(&pal, cx),
+            AppScreen::Finished => self.render_finished_body(&pal, cx),
+            AppScreen::Failed => self.render_failed_body(&pal, cx),
+        };
+
+        let cancel_on_close = self.cancelled.clone();
+
+        v_flex()
+            .size_full()
+            .bg(pal.bg)
+            .text_color(pal.text)
+            .rounded_tl(radii.top_left)
+            .rounded_tr(radii.top_right)
+            .rounded_bl(radii.bottom_left)
+            .rounded_br(radii.bottom_right)
+            .overflow_hidden()
+            .child(
+                TitleBar::new()
+                    .h(px(42.0))
+                    .bg(pal.chrome_bg)
+                    .border_b_1()
+                    .border_color(pal.divider)
+                    .rounded_tl(radii.top_left)
+                    .rounded_tr(radii.top_right)
+                    .on_close_window(move |_, window, _| {
+                        cancel_on_close.store(true, Ordering::SeqCst);
+                        window.remove_window();
+                    })
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .pr(px(6.0))
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap(px(9.0))
+                                    .child(img(titlebar_icon).size(px(24.0)).flex_shrink_0())
+                                    .child(
+                                        div()
+                                            .text_size(px(13.0))
+                                            .line_height(px(18.0))
+                                            .font_semibold()
+                                            .text_color(pal.text)
+                                            .child(APP_NAME),
                                     ),
                             )
                             .child(
-                                clickable_button(("remove-nsp", idx), running)
-                                    .label("×")
-                                    .ghost()
-                                    .xsmall()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.remove_nsp_path(idx, cx);
-                                    })),
+                                div()
+                                    .id("theme-toggle-icon")
+                                    .size(px(30.0))
+                                    .rounded(px(8.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(pal.btn_hover))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.toggle_theme(window, cx);
+                                    }))
+                                    .child(icon_svg(ICON_THEME, 16.0, pal.text_secondary)),
                             ),
-                        );
-                    }
-                    rows
-                };
-
-                v_flex()
-                    .gap_1()
+                    ),
+            )
+            .child(
+                div()
                     .flex_1()
-                    .min_h(px(110.0))
-                    .child(Label::new(header_label).text_sm().flex_shrink_0())
-                    .child(
-                        div()
-                            .id("nsp-list-scroll")
-                            .flex_1()
-                            .min_h_0()
-                            .rounded(px(6.0))
-                            .border_1()
-                            .border_color(border)
-                            .bg(list_bg)
-                            .overflow_y_scroll()
-                            .track_scroll(&self.nsp_scroll_handle)
-                            .scrollbar(&self.nsp_scroll_handle, ScrollbarAxis::Vertical)
-                            .on_drop(cx.listener(|this, dropped: &ExternalPaths, _, cx| {
-                                if !this.running {
-                                    this.push_nsp_paths(dropped.paths().iter().cloned(), cx);
-                                }
-                            }))
-                            .child(list_content),
-                    )
-            })
-            // Action buttons
-            .child(
-                h_flex()
-                    .flex_shrink_0()
-                    .justify_between()
-                    .items_center()
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .child(
-                                clickable_button("add-nsps", running)
-                                    .label("Add NSP files…")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.add_nsp_files(window, cx);
-                                    })),
-                            )
-                            .child(
-                                clickable_button("paste-paths", running)
-                                    .label("Paste paths…")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.open_paste_dialog(window, cx);
-                                    })),
-                            )
-                            .child(
-                                clickable_button(
-                                    "clear-list",
-                                    running || self.nsp_paths.is_empty(),
-                                )
-                                .label("Clear list")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.clear_paths(cx);
-                                })),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .child(
-                                clickable_button("cancel-btn", !running)
-                                    .label("Cancel")
-                                    .danger()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.cancel_extraction(cx);
-                                    })),
-                            )
-                            .child(
-                                clickable_button("extract-btn", running)
-                                    .label("Extract")
-                                    .primary()
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.start_extraction(window, cx);
-                                    })),
-                            ),
-                    ),
+                    .min_h_0()
+                    .w_full()
+                    .overflow_y_scrollbar()
+                    .id("main-body-scroll")
+                    .child(body),
             )
-            // Progress section
-            .child(
-                v_flex()
-                    .flex_shrink_0()
-                    .gap_1()
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .items_center()
-                            .child(
-                                div().flex_1().child(
-                                    Progress::new("extract-progress")
-                                        .value(self.progress_value)
-                                        .loading(self.indeterminate),
-                                ),
-                            )
-                            .child(Label::new(self.percent_text.clone()).w(px(56.0))),
-                    )
-                    .child(Label::new(self.status_text.clone()).text_sm())
-                    .child(
-                        Label::new(if self.current_file_text.is_empty() {
-                            " ".to_string()
-                        } else {
-                            self.current_file_text.clone()
-                        })
-                        .text_xs()
-                        .text_color(muted),
-                    ),
-            )
-            // Log output
-            .child(
-                v_flex()
-                    .gap_1()
-                    .flex_1()
-                    .min_h(px(90.0))
-                    .child(Label::new("Log").text_sm().flex_shrink_0())
-                    .child(
-                        div().flex_1().min_h_0().child(
-                            Textarea::new(&self.log_input)
-                                .font_family(MONO_FONT_FAMILY)
-                                .small()
-                                .readonly(true)
-                                .h_full(),
-                        ),
-                    ),
-            )
-            // Footer
-            .child(
-                v_flex()
-                    .flex_shrink_0()
-                    .gap_1()
-                    .child(
-                        Label::new(
-                            "Choose an empty output folder. DLC stays separate. Failed/cancelled runs retain working files.",
-                        )
-                        .text_xs()
-                        .text_color(muted),
-                    )
-                    .child(
-                        h_flex()
-                            .justify_between()
-                            .items_center()
-                            .child(Label::new(NSTOOL_CREDIT).text_xs().text_color(muted))
-                            .child(
-                                clickable_button("credits-btn", false)
-                                    .label("Credits & licenses")
-                                    .ghost()
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.open_credits(window, cx);
-                                    })),
-                            ),
-                    ),
-            )
+            .child(self.render_footer(&pal, &entries, radii, cx))
     }
 }
 
@@ -969,26 +2921,24 @@ fn main() {
         return;
     }
 
-    gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
-        .run(|cx| {
-            gpui_kit::init(cx);
-            load_embedded_fonts(cx);
+    gpui_kit::application().with_assets(AppAssets).run(|cx| {
+        gpui_kit::init(cx);
+        cx.set_app_identity("nsp-unpacker", APP_NAME);
+        load_embedded_fonts(cx);
 
-            let bounds = Bounds::centered(None, size(px(840.0), px(760.0)), cx);
-            gpui_kit::open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    titlebar: Some(TitlebarOptions {
-                        title: Some(format!("{APP_NAME} {APP_VERSION}").into()),
-                        ..Default::default()
-                    }),
-                    window_min_size: Some(size(px(680.0), px(620.0))),
-                    ..Default::default()
-                },
-                cx,
-                |window, cx| cx.new(|cx| UnpackerApp::new(window, cx)),
-            )
-            .detach_and_log_err(cx);
-        });
+        let bounds = Bounds::centered(None, size(px(960.0), px(860.0)), cx);
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_min_size: Some(size(px(720.0), px(620.0))),
+                window_decorations: Some(WindowDecorations::Client),
+                window_background: WindowBackgroundAppearance::Transparent,
+                app_id: Some("nsp-unpacker".to_string()),
+                ..TitleBar::window_options()
+            },
+            cx,
+            |window, cx| cx.new(|cx| UnpackerApp::new(window, cx)),
+        )
+        .detach_and_log_err(cx);
+    });
 }

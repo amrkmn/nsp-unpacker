@@ -38,6 +38,10 @@ pub struct AppConfig {
     pub keys_path: Option<String>,
     #[serde(default)]
     pub theme: ThemePref,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_output: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub last_inputs: Vec<String>,
 }
 
 /// Returns the active config.json path:
@@ -99,6 +103,8 @@ mod tests {
             nstool_path: Some("/usr/local/bin/nstool".to_string()),
             keys_path: Some("/home/user/.switch/prod.keys".to_string()),
             theme: ThemePref::Dark,
+            last_output: Some("/home/user/Games/Out".to_string()),
+            last_inputs: vec!["/home/user/Games/base.nsp".to_string()],
         };
         save_config_to(&path, &cfg).unwrap();
         let loaded = load_config_from(&path);

@@ -1,9 +1,30 @@
 # Changelog
 
-## 1.0.0
+## 0.0.3
 
-- Cross-platform native desktop GUI written in Rust using GPUI Kit (`gpui-kit`) for Linux, macOS, and Windows.
-- Automatic `nstool` and `prod.keys` discovery across Linux, macOS, and Windows.
-- Automatic base-game, newest-update, and DLC matching with CNMT parsing.
-- Stage-based file-count progress bar with current filename and MiB written, plus expected-file verification before completion.
-- Cross-platform GitHub Actions CI for Linux, macOS, and Windows release builds.
+- Embedded a multi-resolution application icon in Windows executables.
+- Fixed the Windows title-bar theme toggle and simplified theme switching to Light and Dark (using the system appearance on first launch) with sun/moon icons and tooltips.
+- Updated the Linux and Windows app icons to use a borderless dark background.
+
+## 0.0.2
+
+- Redesigned the UI into four views: Ready, Extracting, Finished, and Failed.
+- Added a custom title bar, rounded window corners, and crisp vector icons.
+- Added NSP filename detection for Base, Update, and DLC badges, versions, and file sizes.
+- Added wrapping hover tooltips to show full file and folder paths.
+- Added checkpoint resume (`.nsp-unpacker-state.json`) so cancelled or failed runs can continue where they stopped.
+- Added automatic session restore on startup with a **Resume / Start new** banner.
+- Added a **Tools & keys** modal, **Open folder**, **Copy path**, **Copy log**, and a selectable log box.
+- Added Linux AppImage builds with `.AppImage.zsync` support for Gear Lever updates.
+- Added `nstool` detection next to the `.AppImage` file.
+- Shrunk the release binary size by optimizing `[profile.release]`.
+- Cached Linux APT packages in CI and moved packaging scripts into `.github/scripts/`.
+
+## 0.0.1
+
+- Built the cross-platform Rust desktop GUI with GPUI Kit for Linux, macOS, and Windows.
+- Bundled Geist and Geist Mono fonts with System, Light, and Dark themes.
+- Added automatic `nstool` and `prod.keys` detection.
+- Added base game, newest update, and DLC matching via CNMT parsing.
+- Added file-count progress tracking and output checks before finishing.
+- Added GitHub Actions CI and automated releases with `git-cliff`.

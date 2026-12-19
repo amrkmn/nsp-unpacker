@@ -1,30 +1,42 @@
 # NSP Unpacker
 
-A cross-platform desktop GUI for unpacking Nintendo Switch NSP files into RomFS and ExeFS using [NSTool](https://github.com/jakcron/nstool). Written in Rust with [GPUI Kit](https://gpui-kit.com) for Linux, macOS, and Windows.
+A desktop app for unpacking Nintendo Switch NSP files into RomFS and ExeFS using [NSTool](https://github.com/jakcron/nstool). Built in Rust with [GPUI Kit](https://gpui-kit.com) for Linux, macOS, and Windows.
 
-> This is an independent Rust rewrite following the design and workflow of [adombs/nsp-unpacker](https://github.com/adombs/nsp-unpacker). It isn't affiliated with or endorsed by the original author.
+> This is an independent Rust rewrite inspired by [adombs/nsp-unpacker](https://github.com/adombs/nsp-unpacker). It is not affiliated with the original author.
 
 ## Setup
 
-Grab a build from [Releases](https://github.com/amrkmn/nsp-unpacker/releases), and download [NSTool](https://github.com/jakcron/nstool/releases) separately.
+Download a build from [Releases](https://github.com/amrkmn/nsp-unpacker/releases), and download [NSTool](https://github.com/jakcron/nstool/releases) separately.
 
-Put `nstool` (`nstool.exe` on Windows) next to the app, on your `PATH`, or pick it in the UI. You'll also need your own `prod.keys`.
+- **Linux:** `.AppImage` or `.tar.gz`
+- **macOS (Apple Silicon):** `.tar.gz`
+- **Windows:** `.zip`
+
+Place `nstool` (`nstool.exe` on Windows) next to the app or `.AppImage`, on your `PATH`, or pick it in **Change tools**. You also need your own `prod.keys`.
 
 ## Usage
 
-1. Point the app at `nstool` and `prod.keys` (common paths on Linux, macOS, and Windows are detected automatically).
-2. Add your `.nsp` files using **Add NSP files…**, **Paste paths…**, or drag-and-drop. You can drop base games, updates, and DLCs in together—the newest update is picked automatically, and DLCs are extracted separately.
-3. Pick an empty output folder and click **Extract**.
+1. Check the **Tools ready** bar. The app looks for `nstool` and `prod.keys` automatically, or you can set them in **Change tools**.
+2. Add your `.nsp` files with **Add files**, **Paste paths**, or drag-and-drop. You can mix base games, updates, and DLC together. The newest update is applied automatically, and DLC stays separate.
+3. Hover any file row to see its full path.
+4. Pick a new or empty **Output folder** and click **Extract**.
+5. When done, click **Open folder** to view the files or **Copy log** to copy the log.
 
-Your `nstool` path, `prod.keys` path, and theme (`System`, `Light`, or `Dark`) are saved to `config.json`:
+### Resuming interrupted runs
+
+If a run is cancelled, fails, or you close the app, working files and a `.nsp-unpacker-state.json` checkpoint stay in the output folder. When you reopen the app, you can click **Resume** to skip finished steps or **Start new** to clear the session. Both temporary files are removed once extraction finishes.
+
+### Config location
+
+Settings (`nstool`, `prod.keys`, Light/Dark theme, and any unfinished session) are saved in `config.json`:
 - **Linux:** `~/.config/nsp-unpacker/config.json`
 - **macOS:** `~/Library/Application Support/nsp-unpacker/config.json`
 - **Windows:** `%APPDATA%\nsp-unpacker\config.json`
-- **Portable:** place a `config.json` next to the binary to keep settings local.
+- **Portable:** put a `config.json` next to the binary.
 
 ### Output layout
 
-For a single base game:
+For one base game:
 
 ```text
 output/
@@ -34,29 +46,30 @@ output/
   extraction.json         # title IDs, versions, and output paths
 ```
 
-Multiple base games get separate `<title-id>/` folders. Extra program NCAs go under `programs/<index>/`, and multi-NCA DLCs go under `content-<index>/romfs/`. Entitlement-only DLCs are noted in the log without stopping the batch.
+Multiple base games go into `<title-id>/` folders. Extra program NCAs go under `programs/<index>/`, and multi-NCA DLCs go under `content-<index>/romfs/`. Entitlement-only DLCs are logged without stopping the run.
 
-A few notes:
-- Only standard `.nsp` files are supported (not `.nsz`).
-- Updates need their matching base game; DLCs can be extracted on their own.
-- Make sure you have enough free space for both temporary NCAs and the extracted files. Temporary files are cleaned up on success, or left in the output folder if a run fails or gets cancelled.
+Notes:
+- Only `.nsp` files are supported (not `.nsz`).
+- Updates require their matching base game. DLCs can be unpacked alone.
+- Keep enough free space for both temporary NCAs and the final files.
 
 ## Building from source
 
-Install Rust via `rustup`. On Linux, you'll also need the Vulkan, Wayland/X11, `xkbcommon`, and Fontconfig dev packages.
+Install Rust via `rustup`. On Linux, install the Vulkan, Wayland/X11, `xkbcommon`, and Fontconfig dev packages.
 
 ```bash
 cargo test --lib
 cargo build --release
 ```
 
-The binary is written to `target/release/nsp-unpacker` (`target/release/nsp-unpacker.exe` on Windows).
+The binary is built at `target/release/nsp-unpacker` (`target/release/nsp-unpacker.exe` on Windows).
 
 ## Credits & License
 
 Licensed under the [MIT License](LICENSE).
 
-- Follows the original Windows/Python [adombs/nsp-unpacker](https://github.com/adombs/nsp-unpacker) by adombs.
-- Uses [NSTool](https://github.com/jakcron/nstool) by Jack (jakcron), MIT License (preserved in [licenses/NSTool-MIT.txt](licenses/NSTool-MIT.txt)).
+- Follows the original [adombs/nsp-unpacker](https://github.com/adombs/nsp-unpacker) by adombs.
+- Uses [NSTool](https://github.com/jakcron/nstool) by Jack (jakcron), MIT License ([licenses/NSTool-MIT.txt](licenses/NSTool-MIT.txt)).
+- Bundles [Geist](https://vercel.com/font) and Geist Mono fonts, SIL Open Font License 1.1 ([licenses/Geist-OFL.txt](licenses/Geist-OFL.txt)).
 
-This repo only contains the app source—no keys, tickets, or game files.
+This repo only contains the app source. No keys, tickets, or game files are included.

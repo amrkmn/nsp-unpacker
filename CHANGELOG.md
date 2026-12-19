@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.0.4
+
+- Enlarged the Linux and Windows app icon logo and aligned its colors with the app's slate and blue theme, with stroke-optimized small Windows ICO frames.
+- Updated the README and changelog documentation for v0.0.1 through v0.0.3.
+
 ## 0.0.3
 
 - Embedded a multi-resolution application icon in Windows executables.

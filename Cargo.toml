@@ -3,10 +3,10 @@ members = [".", "crates/nx-extract"]
 resolver = "2"
 
 [workspace.package]
-version = "0.0.4"
+version = "0.0.5"
 edition = "2024"
 license = "MIT"
-repository = "https://github.com/amrkmn/nsp-unpacker"
+repository = "https://github.com/amrkmn/nxtract"
 
 [package]
 name = "nxtract"

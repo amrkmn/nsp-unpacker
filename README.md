@@ -6,7 +6,7 @@ A desktop app for unpacking Nintendo Switch `.nsp` (using [NSTool](https://githu
 
 ## Setup
 
-Download a build from [Releases](https://github.com/amrkmn/nsp-unpacker/releases), and download [NSTool](https://github.com/jakcron/nstool/releases) separately.
+Download a build from [Releases](https://github.com/amrkmn/nxtract/releases), and download [NSTool](https://github.com/jakcron/nstool/releases) separately.
 
 - **Linux:** `.AppImage` or `.tar.gz`
 - **macOS (Apple Silicon):** `.tar.gz`

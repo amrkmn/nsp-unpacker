@@ -6,11 +6,11 @@ TARGET="${2:?usage: package-appimage.sh <tag> <target> <bin-name>}"
 BIN_NAME="${3:?usage: package-appimage.sh <tag> <target> <bin-name>}"
 
 APPIMAGETOOL_VERSION="${APPIMAGETOOL_VERSION:-1.9.1}"
-REPO="${GITHUB_REPOSITORY:-amrkmn/nsp-unpacker}"
+REPO="${GITHUB_REPOSITORY:-amrkmn/nxtract}"
 REPO_OWNER="${REPO%%/*}"
 REPO_NAME="${REPO##*/}"
-NAME="nxtract-${TAG}-${TARGET}"
-UPDATE_INFO="gh-releases-zsync|${REPO_OWNER}|${REPO_NAME}|latest|nxtract-*-${TARGET}.AppImage.zsync"
+NAME="nxtract-${TARGET}"
+UPDATE_INFO="gh-releases-zsync|${REPO_OWNER}|${REPO_NAME}|latest|nxtract-${TARGET}.AppImage.zsync"
 
 rm -rf AppDir
 mkdir -p \

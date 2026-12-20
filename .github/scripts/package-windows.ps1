@@ -6,8 +6,8 @@ param(
 
 $ErrorActionPreference = "Stop"
 
-$name = "nxtract-$Tag-$Target"
-$dest = "dist/$name"
+$name = "nxtract-$Target"
+$dest = "dist/nxtract"
 
 if (Test-Path $dest) {
     Remove-Item -Recurse -Force $dest

@@ -30,7 +30,7 @@ use nx_extract::config::{AppConfig, ThemePref, load_config, save_config};
 use nx_extract::extractor::{
     APP_NAME, APP_VERSION, Extractor, InputBatchKind, NSTOOL_CREDIT, ProgressEvent, RealRunner,
     ResumeStatus, check_resumable, classify_inputs, detect_nstool, detect_prod_keys,
-    expand_user_path, is_nup_path, parse_nsp_paths,
+    expand_user_path, is_nsp_path, is_nup_path, parse_nsp_paths,
 };
 
 use ui_helpers::{
@@ -633,13 +633,7 @@ impl UnpackerApp {
                         .flatten()
                         .map(|e| e.path())
                         .filter(|child| {
-                            child.is_file()
-                                && (is_nup_path(child)
-                                    || child
-                                        .extension()
-                                        .and_then(|e| e.to_str())
-                                        .map(|e| e.eq_ignore_ascii_case("nsp"))
-                                        .unwrap_or(false))
+                            child.is_file() && (is_nup_path(child) || is_nsp_path(child))
                         })
                         .collect();
                     sub_files.sort();
@@ -2100,9 +2094,6 @@ impl UnpackerApp {
                             .drag_over::<ExternalPaths>(move |style, _, _, _| {
                                 style.border_color(drag_border).bg(drag_bg)
                             })
-                            .on_drop(cx.listener(|this, dropped: &ExternalPaths, window, cx| {
-                                this.handle_dropped_paths(dropped.paths(), window, cx);
-                            }))
                             .when(!entries.is_empty(), |card| {
                                 card.child(
                                     div()

@@ -45,19 +45,25 @@ pub fn inspect_nup_summary(path: &Path) -> Option<NupEntrySummary> {
         .or_else(|| pkgs.iter().find(|p| p.kind == NupPackageKind::Base))
         .or_else(|| pkgs.first())?;
     let title_name = primary.metadata.title_name.clone();
-    let version_label = if let Some(ref dv) = primary.metadata.display_version {
+    let newest_update = pkgs
+        .iter()
+        .filter(|p| p.kind == NupPackageKind::Update)
+        .max_by_key(|p| p.version);
+    let version_pkg = newest_update.unwrap_or(primary);
+    let version_label = if let Some(ref dv) = version_pkg.metadata.display_version {
         if dv.starts_with('v') || dv.starts_with('V') {
             dv.clone()
         } else {
             format!("v{dv}")
         }
-    } else if let Some(max_upd) = pkgs
-        .iter()
-        .filter(|p| p.kind == NupPackageKind::Update)
-        .map(|p| p.version)
-        .max()
-    {
-        format_title_version(max_upd)
+    } else if newest_update.is_some() {
+        format_title_version(version_pkg.version)
+    } else if let Some(ref dv) = primary.metadata.display_version {
+        if dv.starts_with('v') || dv.starts_with('V') {
+            dv.clone()
+        } else {
+            format!("v{dv}")
+        }
     } else {
         format_title_version(primary.version)
     };
@@ -509,9 +515,10 @@ impl AssetSource for AppAssets {
         {
             if let Ok(px_size) = px_str.parse::<u32>() {
                 let clamped = px_size.clamp(16, 512);
-                let sized = APP_ICON_SVG.replace(
+                let sized = APP_ICON_SVG.replacen(
                     r#"width="256" height="256""#,
                     &format!(r#"width="{clamped}" height="{clamped}""#),
+                    1,
                 );
                 return Ok(Some(Cow::Owned(sized.into_bytes())));
             }

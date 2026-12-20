@@ -59,9 +59,9 @@ pub struct AppConfig {
 /// Returns the active config.json path:
 /// - Portable mode: `<exe_dir>/config.json` if it already exists next to the executable.
 /// - Otherwise standard OS config directory:
-///   - Linux:   `$XDG_CONFIG_HOME/nsp-unpacker/config.json` (`~/.config/nsp-unpacker/config.json`)
-///   - macOS:   `~/Library/Application Support/nsp-unpacker/config.json`
-///   - Windows: `%APPDATA%\nsp-unpacker\config.json`
+///   - Linux:   `$XDG_CONFIG_HOME/nxtract/config.json` (`~/.config/nxtract/config.json`)
+///   - macOS:   `~/Library/Application Support/nxtract/config.json`
+///   - Windows: `%APPDATA%\nxtract\config.json`
 pub fn config_path() -> Option<PathBuf> {
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
@@ -71,13 +71,23 @@ pub fn config_path() -> Option<PathBuf> {
             }
         }
     }
-    dirs::config_dir().map(|dir| dir.join("nsp-unpacker").join("config.json"))
+    dirs::config_dir().map(|dir| dir.join("nxtract").join("config.json"))
 }
 
 pub fn load_config() -> AppConfig {
-    config_path()
-        .map(|p| load_config_from(&p))
-        .unwrap_or_default()
+    if let Some(path) = config_path() {
+        if path.is_file() {
+            return load_config_from(&path);
+        }
+    }
+    // Migrate seamlessly from legacy nsp-unpacker config if present.
+    if let Some(legacy) = dirs::config_dir().map(|dir| dir.join("nsp-unpacker").join("config.json"))
+    {
+        if legacy.is_file() {
+            return load_config_from(&legacy);
+        }
+    }
+    AppConfig::default()
 }
 
 pub fn load_config_from(path: &Path) -> AppConfig {
@@ -110,7 +120,7 @@ mod tests {
     #[test]
     fn test_config_roundtrip() {
         let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("nsp-unpacker").join("config.json");
+        let path = tmp.path().join("nxtract").join("config.json");
         let cfg = AppConfig {
             nstool_path: Some("/usr/local/bin/nstool".to_string()),
             keys_path: Some("/home/user/.switch/prod.keys".to_string()),

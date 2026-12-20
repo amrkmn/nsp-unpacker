@@ -5,12 +5,15 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use gpui_kit::*;
+use nx_extract::extractor::is_nup_path;
+use nx_extract::nup::{NupContainer, NupPackageKind};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NspKind {
     Base,
     Update,
     Dlc,
+    Nup,
     Unknown,
 }
 
@@ -20,9 +23,55 @@ impl NspKind {
             Self::Base => "Base",
             Self::Update => "Update",
             Self::Dlc => "DLC",
+            Self::Nup => "NUP",
             Self::Unknown => "NSP",
         }
     }
+}
+
+#[derive(Debug, Clone)]
+pub struct NupEntrySummary {
+    pub title_name: Option<String>,
+    pub version_label: String,
+    pub package_count: usize,
+}
+
+pub fn inspect_nup_summary(path: &Path) -> Option<NupEntrySummary> {
+    let container = NupContainer::open(path).ok()?;
+    let pkgs = container.packages();
+    let primary = pkgs
+        .iter()
+        .find(|p| p.launch_program())
+        .or_else(|| pkgs.iter().find(|p| p.kind == NupPackageKind::Base))
+        .or_else(|| pkgs.first())?;
+    let title_name = primary.metadata.title_name.clone();
+    let newest_update = pkgs
+        .iter()
+        .filter(|p| p.kind == NupPackageKind::Update)
+        .max_by_key(|p| p.version);
+    let version_pkg = newest_update.unwrap_or(primary);
+    let version_label = if let Some(ref dv) = version_pkg.metadata.display_version {
+        if dv.starts_with('v') || dv.starts_with('V') {
+            dv.clone()
+        } else {
+            format!("v{dv}")
+        }
+    } else if newest_update.is_some() {
+        format_title_version(version_pkg.version)
+    } else if let Some(ref dv) = primary.metadata.display_version {
+        if dv.starts_with('v') || dv.starts_with('V') {
+            dv.clone()
+        } else {
+            format!("v{dv}")
+        }
+    } else {
+        format_title_version(primary.version)
+    };
+    Some(NupEntrySummary {
+        title_name,
+        version_label,
+        package_count: pkgs.len(),
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -37,10 +86,17 @@ pub struct NspEntryMeta {
     pub size_bytes: u64,
     pub is_skipped_update: bool,
     pub is_newest_update: bool,
+    pub nup_package_count: Option<usize>,
 }
 
-pub fn analyze_nsp_entries(paths: &[PathBuf]) -> Vec<NspEntryMeta> {
-    let mut entries: Vec<NspEntryMeta> = paths.iter().map(|p| parse_nsp_entry(p)).collect();
+pub fn analyze_nsp_entries(
+    paths: &[PathBuf],
+    nup_cache: &HashMap<PathBuf, Option<NupEntrySummary>>,
+) -> Vec<NspEntryMeta> {
+    let mut entries: Vec<NspEntryMeta> = paths
+        .iter()
+        .map(|p| parse_nsp_entry(p, nup_cache))
+        .collect();
 
     // Find newest update per base_group (or globally if base_group is None)
     let mut newest_update: HashMap<Option<u64>, (u32, usize)> = HashMap::new();
@@ -71,7 +127,10 @@ pub fn analyze_nsp_entries(paths: &[PathBuf]) -> Vec<NspEntryMeta> {
     entries
 }
 
-fn parse_nsp_entry(path: &Path) -> NspEntryMeta {
+fn parse_nsp_entry(
+    path: &Path,
+    nup_cache: &HashMap<PathBuf, Option<NupEntrySummary>>,
+) -> NspEntryMeta {
     let file_name = path
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
@@ -82,6 +141,30 @@ fn parse_nsp_entry(path: &Path) -> NspEntryMeta {
         .unwrap_or_else(|| file_name.clone());
 
     let size_bytes = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+
+    if is_nup_path(path) {
+        let summary = nup_cache.get(path).and_then(|s| s.as_ref());
+        let display_name = summary
+            .and_then(|s| s.title_name.clone())
+            .unwrap_or_else(|| stem.clone());
+        let version_label = summary
+            .map(|s| s.version_label.clone())
+            .unwrap_or_else(|| "—".to_string());
+        let nup_package_count = summary.map(|s| s.package_count);
+        return NspEntryMeta {
+            path: path.to_path_buf(),
+            display_name,
+            file_name,
+            kind: NspKind::Nup,
+            base_group: None,
+            version_num: None,
+            version_label,
+            size_bytes,
+            is_skipped_update: false,
+            is_newest_update: false,
+            nup_package_count,
+        };
+    }
 
     let mut title_id: Option<u64> = None;
     let mut version_num: Option<u32> = None;
@@ -169,6 +252,7 @@ fn parse_nsp_entry(path: &Path) -> NspEntryMeta {
         size_bytes,
         is_skipped_update: false,
         is_newest_update: false,
+        nup_package_count: None,
     }
 }
 
@@ -395,7 +479,7 @@ impl UiPalette {
 }
 
 pub const APP_ICON_PREFIX: &str = "desktop-icon-";
-const APP_ICON_SVG: &str = include_str!("../assets/linux/nsp-unpacker.svg");
+const APP_ICON_SVG: &str = include_str!("../assets/linux/nxtract.svg");
 
 pub fn app_icon_asset(logical_px: f32, scale_factor: f32) -> SharedString {
     let px_size = (logical_px * scale_factor).round().max(16.0) as u32;
@@ -431,9 +515,10 @@ impl AssetSource for AppAssets {
         {
             if let Ok(px_size) = px_str.parse::<u32>() {
                 let clamped = px_size.clamp(16, 512);
-                let sized = APP_ICON_SVG.replace(
+                let sized = APP_ICON_SVG.replacen(
                     r#"width="256" height="256""#,
                     &format!(r#"width="{clamped}" height="{clamped}""#),
+                    1,
                 );
                 return Ok(Some(Cow::Owned(sized.into_bytes())));
             }

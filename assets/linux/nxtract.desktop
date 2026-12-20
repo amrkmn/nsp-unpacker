@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=NXtract
+Comment=Extract RomFS and ExeFS from Nintendo Switch NSP and NUP files
+Exec=nxtract
+Icon=nxtract
+Categories=Utility;Archiving;
+Terminal=false
+StartupNotify=true
+StartupWMClass=nxtract

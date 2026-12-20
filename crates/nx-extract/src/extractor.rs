@@ -10,7 +10,7 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-pub const STATE_FILE_NAME: &str = ".nsp-unpacker-state.json";
+pub const STATE_FILE_NAME: &str = ".nxtract-state.json";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct InputFingerprint {
@@ -88,7 +88,7 @@ pub fn check_resumable(output: &Path, inputs: &[PathBuf]) -> ResumeStatus {
     }
 }
 
-pub const APP_NAME: &str = "NSP Unpacker";
+pub const APP_NAME: &str = "NXtract";
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const NSTOOL_CREDIT: &str = "NSTool by Jack (jakcron) | MIT License";
 
@@ -243,6 +243,52 @@ pub fn expand_user_path(raw: &str) -> PathBuf {
         }
     }
     PathBuf::from(trimmed)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputBatchKind {
+    Empty,
+    NspOnly,
+    NupOnly,
+    Mixed,
+    Unsupported,
+}
+
+pub fn is_nsp_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("nsp"))
+        .unwrap_or(false)
+}
+
+pub fn is_nup_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("nup"))
+        .unwrap_or(false)
+}
+
+pub fn classify_inputs(inputs: &[PathBuf]) -> InputBatchKind {
+    if inputs.is_empty() {
+        return InputBatchKind::Empty;
+    }
+    let mut has_nsp = false;
+    let mut has_nup = false;
+    for path in inputs {
+        if is_nsp_path(path) {
+            has_nsp = true;
+        } else if is_nup_path(path) {
+            has_nup = true;
+        } else {
+            return InputBatchKind::Unsupported;
+        }
+    }
+    match (has_nsp, has_nup) {
+        (true, false) => InputBatchKind::NspOnly,
+        (false, true) => InputBatchKind::NupOnly,
+        (true, true) => InputBatchKind::Mixed,
+        (false, false) => InputBatchKind::Empty,
+    }
 }
 
 pub fn parse_nsp_paths(raw: &str) -> Vec<PathBuf> {
@@ -837,8 +883,33 @@ impl<R: ToolRunner, L: FnMut(String), P: FnMut(ProgressEvent)> Extractor<R, L, P
     }
 
     pub fn extract(&mut self, inputs: &[PathBuf]) -> Result<(), String> {
-        if inputs.is_empty() {
-            return Err("Choose at least one NSP.".to_string());
+        match classify_inputs(inputs) {
+            InputBatchKind::Empty => {
+                return Err("Choose at least one .nsp or .nup file.".to_string());
+            }
+            InputBatchKind::Mixed => {
+                return Err(
+                    "Cannot mix .nsp and .nup files in the same extraction run. Extract them separately."
+                        .to_string(),
+                );
+            }
+            InputBatchKind::Unsupported => {
+                return Err(
+                    "All inputs must be .nsp or .nup files (compressed .nsz files are unsupported)."
+                        .to_string(),
+                );
+            }
+            InputBatchKind::NupOnly => {
+                return crate::nup::extract_nups(
+                    inputs,
+                    &self.output,
+                    true,
+                    &self.cancelled,
+                    &mut self.log,
+                    &mut self.progress,
+                );
+            }
+            InputBatchKind::NspOnly => {}
         }
         for path in std::iter::once(&self.tool)
             .chain(std::iter::once(&self.keys))
@@ -847,16 +918,6 @@ impl<R: ToolRunner, L: FnMut(String), P: FnMut(ProgressEvent)> Extractor<R, L, P
             if !path.is_file() {
                 return Err(format!("File not found: {}", path.display()));
             }
-        }
-        if inputs.iter().any(|p| {
-            p.extension()
-                .and_then(|e| e.to_str())
-                .map(|e| !e.eq_ignore_ascii_case("nsp"))
-                .unwrap_or(true)
-        }) {
-            return Err(
-                "All inputs must be .nsp files (compressed .nsz files are unsupported).".to_string(),
-            );
         }
         let fingerprints = fingerprint_inputs(inputs)?;
         let mut state: Option<ExtractionState> = None;
@@ -1625,5 +1686,45 @@ mod tests {
         // Missing work dir -> None
         fs::remove_dir_all(&work).unwrap();
         assert_eq!(check_resumable(&out, &[nsp_a]), ResumeStatus::None);
+    }
+
+    #[test]
+    fn test_classify_inputs_and_mixed_rejection() {
+        assert_eq!(classify_inputs(&[]), InputBatchKind::Empty);
+        assert_eq!(
+            classify_inputs(&[PathBuf::from("a.nsp"), PathBuf::from("b.NSP")]),
+            InputBatchKind::NspOnly
+        );
+        assert_eq!(
+            classify_inputs(&[PathBuf::from("a.nup"), PathBuf::from("b.NUP")]),
+            InputBatchKind::NupOnly
+        );
+        assert_eq!(
+            classify_inputs(&[PathBuf::from("a.nsp"), PathBuf::from("b.nup")]),
+            InputBatchKind::Mixed
+        );
+        assert_eq!(
+            classify_inputs(&[PathBuf::from("a.nsz")]),
+            InputBatchKind::Unsupported
+        );
+
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tmp.path().join("out");
+        let nsp = tmp.path().join("game.nsp");
+        let nup = tmp.path().join("game.nup");
+        fs::write(&nsp, b"nsp").unwrap();
+        fs::write(&nup, b"nup").unwrap();
+
+        let mut extractor = Extractor::new(
+            tmp.path().join("missing_nstool"),
+            tmp.path().join("missing_prod.keys"),
+            out,
+            Arc::new(AtomicBool::new(false)),
+            RealRunner,
+            |_| {},
+            |_| {},
+        );
+        let err = extractor.extract(&[nsp, nup]).unwrap_err();
+        assert!(err.contains("Cannot mix .nsp and .nup"));
     }
 }

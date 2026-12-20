@@ -3,6 +3,7 @@
 mod ui_helpers;
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -18,7 +19,7 @@ use gpui_kit::component::{
     h_flex,
     input::{Input, InputState, Textarea, TextareaState},
     label::Label,
-    scroll::ScrollableElement as _,
+    scroll::{ScrollableElement as _, Scrollbar},
     tooltip::Tooltip,
     v_flex, window_corner_radii,
 };
@@ -27,16 +28,17 @@ use gpui_kit::*;
 
 use nsp_unpacker::config::{AppConfig, ThemePref, load_config, save_config};
 use nsp_unpacker::extractor::{
-    APP_NAME, APP_VERSION, Extractor, NSTOOL_CREDIT, ProgressEvent, RealRunner, ResumeStatus,
-    check_resumable, detect_nstool, detect_prod_keys, expand_user_path, parse_nsp_paths,
+    APP_NAME, APP_VERSION, Extractor, InputBatchKind, NSTOOL_CREDIT, ProgressEvent, RealRunner,
+    ResumeStatus, check_resumable, classify_inputs, detect_nstool, detect_prod_keys,
+    expand_user_path, is_nup_path, parse_nsp_paths,
 };
 
 use ui_helpers::{
     AppAssets, ICON_ALERT, ICON_ARROW_RIGHT, ICON_CHECK, ICON_CHECK_CIRCLE, ICON_CIRCLE,
     ICON_CLIPBOARD, ICON_COPY, ICON_DOWNLOAD, ICON_FILE, ICON_FOLDER, ICON_INFO, ICON_LOADER,
-    ICON_MINUS_CIRCLE, ICON_PLUS, ICON_X, ICON_X_CIRCLE, NspEntryMeta, NspKind,
+    ICON_MINUS_CIRCLE, ICON_PLUS, ICON_X, ICON_X_CIRCLE, NspEntryMeta, NspKind, NupEntrySummary,
     UiPalette, analyze_nsp_entries, app_icon_asset, format_bytes, format_display_dir,
-    format_duration_secs, icon_svg, open_in_file_manager, wrappable_path,
+    format_duration_secs, icon_svg, inspect_nup_summary, open_in_file_manager, wrappable_path,
 };
 
 const OWN_LICENSE: &str = include_str!("../LICENSE");
@@ -85,10 +87,13 @@ struct UnpackerApp {
     tool_input: Entity<InputState>,
     keys_input: Entity<InputState>,
     output_input: Entity<InputState>,
+    auto_output_path: Option<String>,
     nsp_paths: Vec<PathBuf>,
+    nup_cache: HashMap<PathBuf, Option<NupEntrySummary>>,
     last_run_entries: Vec<NspEntryMeta>,
-    log_input: Entity<TextareaState>,
+    log_lines: Vec<String>,
     log_buffer: String,
+    log_scroll_handle: ScrollHandle,
     log_copied: bool,
     theme_pref: ThemePref,
     running: bool,
@@ -258,18 +263,29 @@ fn format_count(n: usize) -> String {
 
 fn detect_stage_from_log(line: &str) -> Option<usize> {
     let trimmed = line.trim();
+    let lower = trimmed.to_ascii_lowercase();
     if trimmed.starts_with("Extracting DLC ")
         || trimmed.starts_with("DLC ")
         || trimmed.starts_with("Done.")
     {
         Some(3)
-    } else if trimmed.contains(": RomFS") {
+    } else if trimmed.contains(": RomFS")
+        || lower.starts_with("[romfs]")
+        || trimmed.starts_with("Extracting Update ")
+    {
         Some(2)
-    } else if trimmed.contains(": ExeFS") || trimmed.starts_with("Extracting game ") {
+    } else if trimmed.contains(": ExeFS")
+        || lower.starts_with("[exefs]")
+        || trimmed.starts_with("Extracting game ")
+        || trimmed.starts_with("Extracting Base ")
+    {
         Some(1)
     } else if trimmed.starts_with("Extracting NSP ")
         || trimmed.starts_with("Reading title metadata")
+        || trimmed.starts_with("Opened ")
+        || trimmed.starts_with("[NUP]")
         || trimmed.contains("] Unpacking ")
+        || trimmed.contains("] Extracting ")
         || trimmed.contains("] Skipping already unpacked ")
     {
         Some(0)
@@ -278,17 +294,28 @@ fn detect_stage_from_log(line: &str) -> Option<usize> {
     }
 }
 
-fn detect_stage_from_progress(stage: &str) -> Option<usize> {
+fn detect_stage_from_progress(stage: &str, current: &str) -> Option<usize> {
     let trimmed = stage.trim();
-    if trimmed.starts_with("Finishing ") || trimmed == "Complete" {
+    let current_lower = current.trim().to_ascii_lowercase();
+    if trimmed.starts_with("Finishing ")
+        || trimmed == "Complete"
+        || trimmed.starts_with("NUP - DLC")
+    {
         Some(3)
-    } else if trimmed == "RomFS" || trimmed.ends_with(": RomFS") {
+    } else if trimmed == "RomFS"
+        || trimmed.ends_with(": RomFS")
+        || current_lower.starts_with("romfs/")
+    {
         Some(2)
-    } else if trimmed == "ExeFS" || trimmed.ends_with(": ExeFS") {
+    } else if trimmed == "ExeFS"
+        || trimmed.ends_with(": ExeFS")
+        || current_lower.starts_with("exefs/")
+    {
         Some(1)
     } else if trimmed.starts_with("NSP ")
         || trimmed.starts_with("Counting files: NSP ")
         || trimmed.starts_with("Reading metadata")
+        || trimmed.starts_with("Reading NUP TOC")
     {
         Some(0)
     } else {
@@ -308,6 +335,16 @@ fn parse_unpack_index(text: &str) -> Option<usize> {
     let slash = after_nsp.find('/')?;
     let n: usize = after_nsp[..slash].parse().ok()?;
     n.checked_sub(1)
+}
+
+fn default_extract_dir(archive: &Path) -> PathBuf {
+    let parent = archive.parent().unwrap_or_else(|| Path::new(""));
+    let stem = archive
+        .file_stem()
+        .filter(|s| !s.is_empty())
+        .or_else(|| archive.file_name())
+        .unwrap_or_else(|| std::ffi::OsStr::new("extracted"));
+    parent.join(stem)
 }
 
 fn discover_output_items(out_dir: &Path) -> Vec<OutputItem> {
@@ -342,6 +379,45 @@ fn discover_output_items(out_dir: &Path) -> Vec<OutputItem> {
                     }
                 }
             }
+        }
+    }
+    if items.is_empty() {
+        // Check for standard NUP multi-package folders (base, updates, dlc, programs)
+        let base_dir = out_dir.join("base");
+        if base_dir.is_dir() {
+            items.push(OutputItem {
+                title: "Base game".to_string(),
+                subtitle: "Extracted from NUP".to_string(),
+                path: base_dir,
+                is_dlc: false,
+            });
+        }
+        let updates_dir = out_dir.join("updates");
+        if updates_dir.is_dir() {
+            items.push(OutputItem {
+                title: "Updates".to_string(),
+                subtitle: "Extracted from NUP".to_string(),
+                path: updates_dir,
+                is_dlc: false,
+            });
+        }
+        let dlc_dir = out_dir.join("dlc");
+        if dlc_dir.is_dir() {
+            items.push(OutputItem {
+                title: "DLC".to_string(),
+                subtitle: "DLC · kept separate".to_string(),
+                path: dlc_dir,
+                is_dlc: true,
+            });
+        }
+        let programs_dir = out_dir.join("programs");
+        if programs_dir.is_dir() {
+            items.push(OutputItem {
+                title: "Additional programs".to_string(),
+                subtitle: "Multi-program NUP".to_string(),
+                path: programs_dir,
+                is_dlc: false,
+            });
         }
     }
     if items.is_empty() {
@@ -429,19 +505,18 @@ impl UnpackerApp {
                 .placeholder("Choose a new or empty output folder")
                 .default_value(restored_output)
         });
-        let log_input = cx.new(|cx| {
-            TextareaState::new(window, cx).placeholder("Extraction log will appear here…")
-        });
-
         Self {
             screen: AppScreen::Ready,
             tool_input,
             keys_input,
             output_input,
+            auto_output_path: None,
             nsp_paths: restored_inputs,
+            nup_cache: HashMap::new(),
             last_run_entries: Vec::new(),
-            log_input,
+            log_lines: Vec::new(),
             log_buffer: String::new(),
+            log_scroll_handle: ScrollHandle::new(),
             log_copied: false,
             theme_pref: initial_theme,
             running: false,
@@ -519,40 +594,119 @@ impl UnpackerApp {
         .detach();
     }
 
-    fn push_nsp_paths(&mut self, paths: impl IntoIterator<Item = PathBuf>, cx: &mut Context<Self>) {
+    fn sync_default_output(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let current = self.output_input.read(cx).value().trim().to_string();
+        let is_auto_or_empty = current.is_empty()
+            || self
+                .auto_output_path
+                .as_deref()
+                .map(|auto| auto == current)
+                .unwrap_or(false);
+        if !is_auto_or_empty {
+            return;
+        }
+        let next = self
+            .nsp_paths
+            .first()
+            .map(|p| default_extract_dir(p).to_string_lossy().into_owned())
+            .unwrap_or_default();
+        self.auto_output_path = (!next.is_empty()).then(|| next.clone());
+        self.output_input.update(cx, |state, cx| {
+            state.set_value(next, window, cx);
+        });
+    }
+
+    fn handle_dropped_paths(
+        &mut self,
+        paths: &[PathBuf],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.running {
+            return;
+        }
+        let mut expanded = Vec::new();
+        for p in paths {
+            if p.is_dir() {
+                if let Ok(entries) = fs::read_dir(p) {
+                    let mut sub_files: Vec<PathBuf> = entries
+                        .flatten()
+                        .map(|e| e.path())
+                        .filter(|child| {
+                            child.is_file()
+                                && (is_nup_path(child)
+                                    || child
+                                        .extension()
+                                        .and_then(|e| e.to_str())
+                                        .map(|e| e.eq_ignore_ascii_case("nsp"))
+                                        .unwrap_or(false))
+                        })
+                        .collect();
+                    sub_files.sort();
+                    expanded.extend(sub_files);
+                }
+            } else {
+                expanded.push(p.clone());
+            }
+        }
+        if expanded.is_empty() {
+            return;
+        }
+        if self.screen != AppScreen::Ready {
+            self.screen = AppScreen::Ready;
+        }
+        self.push_nsp_paths(expanded, window, cx);
+    }
+
+    fn push_nsp_paths(
+        &mut self,
+        paths: impl IntoIterator<Item = PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let mut changed = false;
         for path in paths {
             if !self.nsp_paths.contains(&path) {
+                if is_nup_path(&path) && !self.nup_cache.contains_key(&path) {
+                    let summary = inspect_nup_summary(&path);
+                    self.nup_cache.insert(path.clone(), summary);
+                }
                 self.nsp_paths.push(path);
                 changed = true;
             }
         }
         if changed {
+            self.sync_default_output(window, cx);
             cx.notify();
         }
     }
 
-    fn remove_nsp_path(&mut self, index: usize, cx: &mut Context<Self>) {
+    fn remove_nsp_path(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         if index < self.nsp_paths.len() {
-            self.nsp_paths.remove(index);
+            let removed = self.nsp_paths.remove(index);
+            self.nup_cache.remove(&removed);
+            self.sync_default_output(window, cx);
             cx.notify();
         }
     }
 
-    fn add_nsp_files(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+    fn add_nsp_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let receiver = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
             multiple: true,
-            prompt: Some("Select base, update, and DLC NSPs".into()),
+            prompt: Some("Select base, update, DLC .nsp or .nup files".into()),
         });
+        let window_handle = window.window_handle();
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(Some(selected))) = receiver.await {
                 if selected.is_empty() {
                     return;
                 }
-                let _ = this.update(cx, |app, cx| {
-                    app.push_nsp_paths(selected, cx);
+                let _ = window_handle.update(cx, |_, window, cx| {
+                    let _ = this.update(cx, |app, cx| {
+                        app.push_nsp_paths(selected, window, cx);
+                    });
                 });
             }
         })
@@ -562,7 +716,7 @@ impl UnpackerApp {
     fn open_paste_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let paste_state = cx.new(|cx| {
             TextareaState::new(window, cx)
-                .placeholder("Paste .nsp paths here, one per line (quoted paths are accepted)")
+                .placeholder("Paste .nsp or .nup paths here, one per line (quoted paths are accepted)")
         });
         let app = cx.entity().downgrade();
         window.open_dialog(cx, move |dialog, _, _| {
@@ -571,18 +725,18 @@ impl UnpackerApp {
             let paste_for_btn = paste_state.clone();
             let app_for_btn = app.clone();
             dialog
-                .title("Paste NSP paths")
+                .title("Paste game file paths")
                 .overlay(true)
                 .overlay_closable(true)
                 .close_button(false)
                 .w(px(620.0))
                 .child(Textarea::new(&paste_state).h(px(200.0)))
-                .on_ok(move |_, _, cx| {
+                .on_ok(move |_, window, cx| {
                     let raw = paste_for_ok.read(cx).value().to_string();
                     let parsed = parse_nsp_paths(&raw);
                     if let Some(app) = app_for_ok.upgrade() {
                         app.update(cx, |this, cx| {
-                            this.push_nsp_paths(parsed, cx);
+                            this.push_nsp_paths(parsed, window, cx);
                         });
                     }
                     true
@@ -605,7 +759,7 @@ impl UnpackerApp {
                                     let parsed = parse_nsp_paths(&raw);
                                     if let Some(app) = app_for_btn.upgrade() {
                                         app.update(cx, |this, cx| {
-                                            this.push_nsp_paths(parsed, cx);
+                                            this.push_nsp_paths(parsed, window, cx);
                                         });
                                     }
                                     window.close_dialog(cx);
@@ -742,14 +896,22 @@ impl UnpackerApp {
         });
     }
 
-    fn clear_paths(&mut self, cx: &mut Context<Self>) {
+    fn clear_paths(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.nsp_paths.is_empty() {
             self.nsp_paths.clear();
+            self.nup_cache.clear();
+            self.sync_default_output(window, cx);
             cx.notify();
         }
     }
 
-    fn append_log(&mut self, line: &str, window: &mut Window, cx: &mut Context<Self>) {
+    fn is_log_at_bottom(&self) -> bool {
+        let max_y = self.log_scroll_handle.max_offset().y;
+        let cur_y = -self.log_scroll_handle.offset().y;
+        max_y <= px(1.0) || (max_y - cur_y) <= px(18.0)
+    }
+
+    fn push_log_line(&mut self, line: &str) {
         if let Some(idx) = parse_unpack_index(line) {
             self.active_unpack_index = Some(idx);
         }
@@ -762,10 +924,9 @@ impl UnpackerApp {
             self.log_buffer.push('\n');
         }
         self.log_buffer.push_str(line);
-        let full = self.log_buffer.clone();
-        self.log_input.update(cx, |state, cx| {
-            state.set_value(full, window, cx);
-        });
+        for part in line.split('\n') {
+            self.log_lines.push(part.to_string());
+        }
     }
 
     fn copy_log(&mut self, cx: &mut Context<Self>) {
@@ -788,7 +949,7 @@ impl UnpackerApp {
         if let Some(idx) = parse_unpack_index(&event.stage) {
             self.active_unpack_index = Some(idx);
         }
-        if let Some(stage) = detect_stage_from_progress(&event.stage) {
+        if let Some(stage) = detect_stage_from_progress(&event.stage, &event.current) {
             if stage >= self.current_stage {
                 self.current_stage = stage;
             }
@@ -833,20 +994,44 @@ impl UnpackerApp {
         let keys_raw = self.keys_input.read(cx).value().to_string();
         let output_raw = self.output_input.read(cx).value().to_string();
 
-        if self.nsp_paths.is_empty() {
-            open_notice_dialog(
-                window,
-                cx,
-                "No game files",
-                "Add at least one .nsp file before extracting.",
-            );
-            return;
+        let batch_kind = classify_inputs(&self.nsp_paths);
+        match batch_kind {
+            InputBatchKind::Empty => {
+                open_notice_dialog(
+                    window,
+                    cx,
+                    "No game files",
+                    "Add at least one .nsp or .nup file before extracting.",
+                );
+                return;
+            }
+            InputBatchKind::Mixed => {
+                open_notice_dialog(
+                    window,
+                    cx,
+                    "Mixed file types",
+                    "Cannot mix .nsp and .nup files in the same extraction run. Extract them separately.",
+                );
+                return;
+            }
+            InputBatchKind::Unsupported => {
+                open_notice_dialog(
+                    window,
+                    cx,
+                    "Unsupported files",
+                    "All inputs must be .nsp or .nup files (compressed .nsz files are unsupported).",
+                );
+                return;
+            }
+            InputBatchKind::NspOnly | InputBatchKind::NupOnly => {}
         }
+
+        let requires_nsp_tools = batch_kind == InputBatchKind::NspOnly;
         let mut missing = Vec::new();
-        if tool_raw.trim().is_empty() {
+        if requires_nsp_tools && tool_raw.trim().is_empty() {
             missing.push("NSTool executable");
         }
-        if keys_raw.trim().is_empty() {
+        if requires_nsp_tools && keys_raw.trim().is_empty() {
             missing.push("prod.keys");
         }
         if output_raw.trim().is_empty() {
@@ -877,16 +1062,20 @@ impl UnpackerApp {
         let keys = expand_user_path(&keys_raw);
         let output = expand_user_path(&output_raw);
         let inputs = self.nsp_paths.clone();
-        self.pending_session = Some((
-            output_raw.trim().to_string(),
-            inputs
-                .iter()
-                .map(|p| p.to_string_lossy().into_owned())
-                .collect(),
-        ));
+        self.pending_session = if requires_nsp_tools {
+            Some((
+                output_raw.trim().to_string(),
+                inputs
+                    .iter()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .collect(),
+            ))
+        } else {
+            None
+        };
         self.persist_config(cx);
 
-        self.last_run_entries = analyze_nsp_entries(&inputs);
+        self.last_run_entries = analyze_nsp_entries(&inputs, &self.nup_cache);
         self.screen = AppScreen::Extracting;
         self.running = true;
         self.cancelled.store(false, Ordering::SeqCst);
@@ -904,10 +1093,9 @@ impl UnpackerApp {
         self.output_items.clear();
         self.last_error.clear();
         self.show_resume_banner = false;
+        self.log_lines.clear();
         self.log_buffer.clear();
-        self.log_input.update(cx, |state, cx| {
-            state.set_value(String::new(), window, cx);
-        });
+        self.log_scroll_handle.set_offset(point(px(0.0), px(0.0)));
         cx.notify();
 
         let (tx, rx) = mpsc::channel::<WorkerMessage>();
@@ -959,12 +1147,15 @@ impl UnpackerApp {
                 }
 
                 if !batch.is_empty() {
-                    let update_res = window_handle.update(cx, |_, window, cx| {
+                    let update_res = window_handle.update(cx, |_, _window, cx| {
                         let _ = this.update(cx, |app, cx| {
+                            let was_at_bottom = app.is_log_at_bottom();
+                            let mut log_dirty = false;
                             for msg in batch {
                                 match msg {
                                     WorkerMessage::Log(line) => {
-                                        app.append_log(&line, window, cx);
+                                        app.push_log_line(&line);
+                                        log_dirty = true;
                                     }
                                     WorkerMessage::Progress(event) => app.apply_progress(event),
                                     WorkerMessage::Done(out_dir) => {
@@ -987,7 +1178,8 @@ impl UnpackerApp {
                                             "Done in {}",
                                             format_duration_secs(app.elapsed_secs)
                                         );
-                                        app.append_log(&done_msg, window, cx);
+                                        app.push_log_line(&done_msg);
+                                        log_dirty = true;
                                     }
                                     WorkerMessage::Error(detail) => {
                                         app.running = false;
@@ -1000,9 +1192,13 @@ impl UnpackerApp {
                                         app.last_error = detail.clone();
                                         app.screen = AppScreen::Failed;
                                         finished = true;
-                                        app.append_log(&detail, window, cx);
+                                        app.push_log_line(&detail);
+                                        log_dirty = true;
                                     }
                                 }
+                            }
+                            if log_dirty && was_at_bottom {
+                                app.log_scroll_handle.scroll_to_bottom();
                             }
                             cx.notify();
                         });
@@ -1034,7 +1230,9 @@ impl UnpackerApp {
         self.show_resume_banner = false;
         self.pending_session = None;
         self.nsp_paths.clear();
+        self.nup_cache.clear();
         self.last_run_entries.clear();
+        self.auto_output_path = None;
         self.output_input.update(cx, |state, cx| {
             state.set_value(String::new(), window, cx);
         });
@@ -1048,11 +1246,12 @@ impl UnpackerApp {
         self.last_error.clear();
         if clear_files {
             self.nsp_paths.clear();
+            self.nup_cache.clear();
             self.last_run_entries.clear();
+            self.log_lines.clear();
             self.log_buffer.clear();
-            self.log_input.update(cx, |state, cx| {
-                state.set_value(String::new(), window, cx);
-            });
+            self.log_scroll_handle.set_offset(point(px(0.0), px(0.0)));
+            self.sync_default_output(window, cx);
         }
         cx.notify();
     }
@@ -1112,6 +1311,7 @@ impl UnpackerApp {
             NspKind::Base => (pal.base_bg, pal.base_fg),
             NspKind::Update => (pal.update_bg, pal.update_fg),
             NspKind::Dlc => (pal.dlc_bg, pal.dlc_fg),
+            NspKind::Nup => (pal.base_bg, pal.base_fg),
             NspKind::Unknown => (pal.neutral_badge_bg, pal.neutral_badge_fg),
         };
         div()
@@ -1216,23 +1416,37 @@ impl UnpackerApp {
             )
             .child(
                 div()
+                    .relative()
                     .h(px(190.0))
                     .w_full()
                     .rounded(px(10.0))
                     .bg(pal.log_bg)
                     .border_1()
                     .border_color(pal.divider)
-                    .p(px(4.0))
+                    .overflow_hidden()
                     .child(
-                        Textarea::new(&self.log_input)
+                        div()
+                            .id("log-scroll")
+                            .size_full()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.log_scroll_handle)
+                            .px(px(12.0))
+                            .py(px(8.0))
                             .font_family(MONO_FONT_FAMILY)
                             .text_size(px(12.0))
                             .line_height(px(18.0))
                             .text_color(pal.text_muted)
-                            .appearance(false)
-                            .readonly(true)
-                            .h_full(),
-                    ),
+                            .child(if self.log_lines.is_empty() {
+                                div().child("Extraction log will appear here…")
+                            } else {
+                                let mut col = v_flex().w_full();
+                                for line in &self.log_lines {
+                                    col = col.child(div().w_full().child(line.clone()));
+                                }
+                                col
+                            }),
+                    )
+                    .child(Scrollbar::vertical(&self.log_scroll_handle)),
             )
     }
 
@@ -1412,9 +1626,12 @@ impl UnpackerApp {
         let tool_raw = self.tool_input.read(cx).value().trim().to_string();
         let keys_raw = self.keys_input.read(cx).value().trim().to_string();
 
+        let batch_kind = classify_inputs(&self.nsp_paths);
+        let is_nup_mode = batch_kind == InputBatchKind::NupOnly;
+
         let tool_ok = !tool_raw.is_empty() && expand_user_path(&tool_raw).is_file();
         let keys_ok = !keys_raw.is_empty() && expand_user_path(&keys_raw).is_file();
-        let tools_ready = tool_ok && keys_ok;
+        let tools_ready = is_nup_mode || (tool_ok && keys_ok);
 
         let tool_name = if tool_ok {
             expand_user_path(&tool_raw)
@@ -1424,14 +1641,18 @@ impl UnpackerApp {
         } else {
             "nstool missing".to_string()
         };
-        let tools_summary = if tools_ready {
+        let tools_summary = if is_nup_mode {
+            "Pure-Rust NUP mode · NSTool and prod.keys not required".to_string()
+        } else if tool_ok && keys_ok {
             format!("Tools ready · {tool_name} · prod.keys found")
         } else if !tool_ok && !keys_ok {
-            "Setup needed · NSTool and prod.keys not configured".to_string()
+            "Setup needed for .nsp · NSTool and prod.keys not configured (.nup works without them)"
+                .to_string()
         } else if !tool_ok {
-            "Setup needed · NSTool executable not found".to_string()
+            "Setup needed for .nsp · NSTool executable not found (.nup works without it)"
+                .to_string()
         } else {
-            "Setup needed · prod.keys not found".to_string()
+            "Setup needed for .nsp · prod.keys not found (.nup works without it)".to_string()
         };
 
         // Folder status line
@@ -1479,7 +1700,18 @@ impl UnpackerApp {
             .map(|e| e.version_label.clone());
 
         let files_summary = if entries.is_empty() {
-            "Add base game, updates, and DLC .nsp files together".to_string()
+            "Add .nsp (base, updates, DLC) or .nup files".to_string()
+        } else if batch_kind == InputBatchKind::Mixed {
+            "Cannot mix .nsp and .nup files in one run — remove one type to continue".to_string()
+        } else if is_nup_mode {
+            if entries.len() == 1 {
+                "1 NUP archive · pure-Rust extraction (no keys needed)".to_string()
+            } else {
+                format!(
+                    "{} NUP archives · each extracted into its own subfolder",
+                    entries.len()
+                )
+            }
         } else {
             let mut parts = Vec::new();
             if base_count > 0 {
@@ -1518,12 +1750,20 @@ impl UnpackerApp {
         let mut rows_col = v_flex().w_full();
         for (idx, entry) in entries.iter().enumerate() {
             let (status_text, status_is_ok) = match entry.kind {
-                NspKind::Base => ("Extracted first", false),
-                NspKind::Update if entry.is_newest_update => ("Newest, applied", true),
-                NspKind::Update if entry.is_skipped_update => ("Older, skipped", false),
-                NspKind::Update => ("Applied on base", false),
-                NspKind::Dlc => ("Saved separately", false),
-                NspKind::Unknown => ("Queued", false),
+                NspKind::Base => ("Extracted first".to_string(), false),
+                NspKind::Update if entry.is_newest_update => ("Newest, applied".to_string(), true),
+                NspKind::Update if entry.is_skipped_update => ("Older, skipped".to_string(), false),
+                NspKind::Update => ("Applied on base".to_string(), false),
+                NspKind::Dlc => ("Saved separately".to_string(), false),
+                NspKind::Nup => {
+                    let lbl = match entry.nup_package_count {
+                        Some(1) => "1 package · direct".to_string(),
+                        Some(n) => format!("{n} packages · direct"),
+                        None => "Direct NUP".to_string(),
+                    };
+                    (lbl, true)
+                }
+                NspKind::Unknown => ("Queued".to_string(), false),
             };
 
             let tip_file = entry.file_name.clone();
@@ -1626,8 +1866,8 @@ impl UnpackerApp {
                             .flex_shrink_0()
                             .cursor_pointer()
                             .hover(|s| s.bg(pal.btn_bg))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.remove_nsp_path(idx, cx);
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.remove_nsp_path(idx, window, cx);
                             }))
                             .child(icon_svg(ICON_X, 14.0, pal.text_muted)),
                     ),
@@ -1635,9 +1875,9 @@ impl UnpackerApp {
         }
 
         let drop_label = if entries.is_empty() {
-            "Drop .nsp files here, or click Add files"
+            "Drop .nsp or .nup files here, or click Add files"
         } else {
-            "Drop more .nsp files here"
+            "Drop more .nsp or .nup files here"
         };
 
         let is_resumable = !output_raw.is_empty()
@@ -1838,26 +2078,30 @@ impl UnpackerApp {
                                     .when(!entries.is_empty(), |el| {
                                         el.cursor_pointer()
                                             .hover(|s| s.bg(pal.btn_bg).text_color(pal.text))
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.clear_paths(cx);
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.clear_paths(window, cx);
                                             }))
                                     })
                                     .child("Clear"),
                             ),
                     )
                     // Card with file rows + dropzone
-                    .child(
+                    .child({
+                        let drag_border = pal.accent;
+                        let drag_bg = pal.row_active_bg;
                         v_flex()
+                            .id("file-list-card")
                             .w_full()
                             .rounded(px(14.0))
                             .bg(pal.card_bg)
                             .border_1()
                             .border_color(pal.border)
                             .overflow_hidden()
-                            .on_drop(cx.listener(|this, dropped: &ExternalPaths, _, cx| {
-                                if !this.running {
-                                    this.push_nsp_paths(dropped.paths().iter().cloned(), cx);
-                                }
+                            .drag_over::<ExternalPaths>(move |style, _, _, _| {
+                                style.border_color(drag_border).bg(drag_bg)
+                            })
+                            .on_drop(cx.listener(|this, dropped: &ExternalPaths, window, cx| {
+                                this.handle_dropped_paths(dropped.paths(), window, cx);
                             }))
                             .when(!entries.is_empty(), |card| {
                                 card.child(
@@ -1868,7 +2112,10 @@ impl UnpackerApp {
                                         .child(rows_col),
                                 )
                             })
-                            .child(
+                            .child({
+                                let dz_border = pal.accent;
+                                let dz_bg = pal.row_active_bg;
+                                let dz_text = pal.accent;
                                 h_flex()
                                     .id("drop-zone")
                                     .h(px(if entries.is_empty() { 76.0 } else { 48.0 }))
@@ -1884,13 +2131,19 @@ impl UnpackerApp {
                                     .text_color(pal.text_muted)
                                     .cursor_pointer()
                                     .hover(|s| s.bg(pal.btn_bg).text_color(pal.text_secondary))
+                                    .drag_over::<ExternalPaths>(move |style, _, _, _| {
+                                        style
+                                            .border_color(dz_border)
+                                            .bg(dz_bg)
+                                            .text_color(dz_text)
+                                    })
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.add_nsp_files(window, cx);
                                     }))
                                     .child(icon_svg(ICON_DOWNLOAD, 15.0, pal.text_muted))
-                                    .child(drop_label),
-                            ),
-                    )
+                                    .child(drop_label)
+                            })
+                    })
                     .child(
                         div()
                             .text_size(px(12.0))
@@ -2462,8 +2715,13 @@ impl UnpackerApp {
                             format_bytes(total_bytes)
                         )
                     };
+                    let batch_kind = classify_inputs(&self.nsp_paths);
                     let left_sub = if count == 0 {
-                        "Add .nsp files and an output folder to start".to_string()
+                        "Add .nsp or .nup files and an output folder to start".to_string()
+                    } else if batch_kind == InputBatchKind::NupOnly {
+                        "Pure-Rust extraction · no NSTool or prod.keys required".to_string()
+                    } else if batch_kind == InputBatchKind::Mixed {
+                        "Mixed .nsp and .nup files — extract them in separate runs".to_string()
                     } else {
                         "Newest update merged with base · DLC saved separately".to_string()
                     };
@@ -2827,7 +3085,7 @@ impl UnpackerApp {
 impl Render for UnpackerApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let pal = UiPalette::for_mode(cx.theme().mode.is_dark());
-        let entries = analyze_nsp_entries(&self.nsp_paths);
+        let entries = analyze_nsp_entries(&self.nsp_paths, &self.nup_cache);
         let titlebar_icon = app_icon_asset(24.0, window.scale_factor());
         let radii = if window.is_maximized() {
             Corners::default()
@@ -2843,8 +3101,16 @@ impl Render for UnpackerApp {
         };
 
         let cancel_on_close = self.cancelled.clone();
+        let is_dragging_files = cx.has_active_drag() && !self.running;
+        let overlay_backdrop = if cx.theme().mode.is_dark() {
+            hsla(0.0, 0.0, 0.0, 0.58)
+        } else {
+            hsla(0.0, 0.0, 0.0, 0.25)
+        };
 
         v_flex()
+            .id("app-root")
+            .relative()
             .size_full()
             .bg(pal.bg)
             .text_color(pal.text)
@@ -2853,6 +3119,9 @@ impl Render for UnpackerApp {
             .rounded_bl(radii.bottom_left)
             .rounded_br(radii.bottom_right)
             .overflow_hidden()
+            .on_drop(cx.listener(|this, dropped: &ExternalPaths, window, cx| {
+                this.handle_dropped_paths(dropped.paths(), window, cx);
+            }))
             .child(
                 TitleBar::new()
                     .h(px(42.0))
@@ -2927,6 +3196,56 @@ impl Render for UnpackerApp {
                     .child(body),
             )
             .child(self.render_footer(&pal, &entries, radii, cx))
+            .when(is_dragging_files, |el| {
+                el.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .bg(overlay_backdrop)
+                        .p(px(28.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            v_flex()
+                                .w_full()
+                                .h_full()
+                                .max_w(px(520.0))
+                                .max_h(px(260.0))
+                                .rounded(px(18.0))
+                                .bg(pal.card_bg)
+                                .border_2()
+                                .border_dashed()
+                                .border_color(pal.accent)
+                                .gap(px(12.0))
+                                .items_center()
+                                .justify_center()
+                                .child(
+                                    div()
+                                        .size(px(52.0))
+                                        .rounded_full()
+                                        .bg(pal.row_active_bg)
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(icon_svg(ICON_DOWNLOAD, 24.0, pal.accent)),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(16.0))
+                                        .font_semibold()
+                                        .text_color(pal.text)
+                                        .child("Drop .nsp or .nup files here"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(13.0))
+                                        .text_color(pal.text_muted)
+                                        .child("Files or folders containing .nsp / .nup archives"),
+                                ),
+                        ),
+                )
+            })
     }
 }
 

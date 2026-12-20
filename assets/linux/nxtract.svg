@@ -10,7 +10,6 @@
     </linearGradient>
   </defs>
   <rect x="0" y="0" width="256" height="256" rx="58" fill="url(#bg)"/>
-  <rect x="2" y="2" width="252" height="252" rx="56" fill="none" stroke="#ffffff" stroke-opacity="0.08" stroke-width="2"/>
   <polygon points="38,190 38,66 64,66 108,144 108,66 130,66 130,190 104,190 60,112 60,190" fill="#e8eaef"/>
   <polygon points="142,66 168,66 218,190 192,190" fill="#3b82f6"/>
   <polygon points="192,66 218,66 168,190 142,190" fill="url(#accent)"/>

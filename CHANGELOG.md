@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.0.5
+
+- Renamed the application and repository from **NSP Unpacker** to **NXtract** with a new borderless **NX** icon and seamless config migration from legacy `nsp-unpacker/config.json`.
+- Added native, pure-Rust `.nup` (NUP v1) container extraction with streaming Raw/Zstd decompression, TOC and per-file SHA-256 verification, TLV metadata display, directory validation, and cancellation rollback — requiring neither `nstool` nor `prod.keys`.
+- Rejected mixed `.nsp` and `.nup` extraction batches with a clear error message.
+- Split the core extraction engine (`config`, `extractor`, `nup`) into a dedicated `crates/nx-extract` workspace crate with zero GUI dependencies.
+- Set the default output folder beside the source file (`<parent>/<file_stem>`) while preserving manual output selections.
+- Replaced the log text box with a sticky-bottom scrollable log viewer (`ScrollHandle` + scrollbar), added milestone logging and throttled progress updates for large ROMs, and fixed RomFS stage bar detection for `.nup` extraction.
+- Improved drag-and-drop to work across the entire window (including folders) with drag-over highlights and a drop overlay.
+- Switched release archives to versionless `nxtract-<target>` filenames extracting to a clean `nxtract/` folder with versionless `latest` AppImage zsync updates.
+
 ## 0.0.4
 
 - Enlarged the Linux and Windows app icon logo and aligned its colors with the app's slate and blue theme, with stroke-optimized small Windows ICO frames.

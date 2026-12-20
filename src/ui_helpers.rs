@@ -473,7 +473,7 @@ impl UiPalette {
 }
 
 pub const APP_ICON_PREFIX: &str = "desktop-icon-";
-const APP_ICON_SVG: &str = include_str!("../assets/linux/nsp-unpacker.svg");
+const APP_ICON_SVG: &str = include_str!("../assets/linux/nxtract.svg");
 
 pub fn app_icon_asset(logical_px: f32, scale_factor: f32) -> SharedString {
     let px_size = (logical_px * scale_factor).round().max(16.0) as u32;

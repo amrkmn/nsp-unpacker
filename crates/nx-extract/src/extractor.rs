@@ -10,7 +10,7 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-pub const STATE_FILE_NAME: &str = ".nsp-unpacker-state.json";
+pub const STATE_FILE_NAME: &str = ".nxtract-state.json";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct InputFingerprint {
@@ -88,7 +88,7 @@ pub fn check_resumable(output: &Path, inputs: &[PathBuf]) -> ResumeStatus {
     }
 }
 
-pub const APP_NAME: &str = "NSP Unpacker";
+pub const APP_NAME: &str = "NXtract";
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const NSTOOL_CREDIT: &str = "NSTool by Jack (jakcron) | MIT License";
 

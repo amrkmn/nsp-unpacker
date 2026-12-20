@@ -23,14 +23,14 @@ jobs:
       matrix:
         include:
           - os: ubuntu-latest
-            bin: nsp-unpacker
-            artifact: nsp-unpacker-linux-x86_64
+            bin: nxtract
+            artifact: nxtract-linux-x86_64
           - os: macos-latest
-            bin: nsp-unpacker
-            artifact: nsp-unpacker-macos-arm64
+            bin: nxtract
+            artifact: nxtract-macos-arm64
           - os: windows-latest
-            bin: nsp-unpacker.exe
-            artifact: nsp-unpacker-windows-x86_64.exe
+            bin: nxtract.exe
+            artifact: nxtract-windows-x86_64.exe
 
     steps:
       - uses: actions/checkout@v4
@@ -63,7 +63,7 @@ jobs:
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
         with:
-          shared-key: "nsp-unpacker"
+          shared-key: "nxtract"
           cache-on-failure: true
 
       - name: Run unit tests

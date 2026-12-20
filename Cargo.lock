@@ -4278,17 +4278,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "nsp-unpacker"
-version = "0.0.4"
-dependencies = [
- "dirs 6.0.0",
- "gpui-kit",
- "nx-extract",
- "serde_json",
- "winresource",
-]
-
-[[package]]
 name = "ntapi"
 version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4424,6 +4413,17 @@ dependencies = [
  "sha2 0.10.9",
  "tempfile",
  "zstd",
+]
+
+[[package]]
+name = "nxtract"
+version = "0.0.4"
+dependencies = [
+ "dirs 6.0.0",
+ "gpui-kit",
+ "nx-extract",
+ "serde_json",
+ "winresource",
 ]
 
 [[package]]

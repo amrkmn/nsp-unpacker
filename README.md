@@ -1,6 +1,6 @@
-# NSP Unpacker
+# NXtract
 
-A desktop app for unpacking Nintendo Switch NSP files into RomFS and ExeFS using [NSTool](https://github.com/jakcron/nstool). Built in Rust with [GPUI Kit](https://gpui-kit.com) for Linux, macOS, and Windows.
+A desktop app for unpacking Nintendo Switch `.nsp` (using [NSTool](https://github.com/jakcron/nstool)) and `.nup` (pure Rust, no keys required) files into RomFS and ExeFS. Built in Rust with [GPUI Kit](https://gpui-kit.com) for Linux, macOS, and Windows.
 
 > This is an independent Rust rewrite inspired by [adombs/nsp-unpacker](https://github.com/adombs/nsp-unpacker). It is not affiliated with the original author.
 
@@ -24,14 +24,14 @@ Place `nstool` (`nstool.exe` on Windows) next to the app or `.AppImage`, on your
 
 ### Resuming interrupted runs
 
-If a run is cancelled, fails, or you close the app, working files and a `.nsp-unpacker-state.json` checkpoint stay in the output folder. When you reopen the app, you can click **Resume** to skip finished steps or **Start new** to clear the session. Both temporary files are removed once extraction finishes.
+If a run is cancelled, fails, or you close the app, working files and a `.nxtract-state.json` checkpoint stay in the output folder. When you reopen the app, you can click **Resume** to skip finished steps or **Start new** to clear the session. Both temporary files are removed once extraction finishes.
 
 ### Config location
 
 Settings (`nstool`, `prod.keys`, Light/Dark theme, and any unfinished session) are saved in `config.json`:
-- **Linux:** `~/.config/nsp-unpacker/config.json`
-- **macOS:** `~/Library/Application Support/nsp-unpacker/config.json`
-- **Windows:** `%APPDATA%\nsp-unpacker\config.json`
+- **Linux:** `~/.config/nxtract/config.json`
+- **macOS:** `~/Library/Application Support/nxtract/config.json`
+- **Windows:** `%APPDATA%\nxtract\config.json`
 - **Portable:** put a `config.json` next to the binary.
 
 ### Output layout
@@ -49,8 +49,9 @@ output/
 Multiple base games go into `<title-id>/` folders. Extra program NCAs go under `programs/<index>/`, and multi-NCA DLCs go under `content-<index>/romfs/`. Entitlement-only DLCs are logged without stopping the run.
 
 Notes:
-- Only `.nsp` files are supported (not `.nsz`).
-- Updates require their matching base game. DLCs can be unpacked alone.
+- `.nsp` and `.nup` files are supported (not `.nsz`). `.nsp` and `.nup` files cannot be mixed in the same run.
+- `.nup` extraction is pure Rust and requires neither `nstool` nor `prod.keys`.
+- Updates require their matching base game for `.nsp`. DLCs can be unpacked alone.
 - Keep enough free space for both temporary NCAs and the final files.
 
 ## Building from source
@@ -58,11 +59,11 @@ Notes:
 Install Rust via `rustup`. On Linux, install the Vulkan, Wayland/X11, `xkbcommon`, and Fontconfig dev packages.
 
 ```bash
-cargo test --lib
+cargo test --workspace --lib
 cargo build --release
 ```
 
-The binary is built at `target/release/nsp-unpacker` (`target/release/nsp-unpacker.exe` on Windows).
+The binary is built at `target/release/nxtract` (`target/release/nxtract.exe` on Windows).
 
 ## Credits & License
 

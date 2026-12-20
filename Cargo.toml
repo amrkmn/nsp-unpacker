@@ -9,7 +9,7 @@ license = "MIT"
 repository = "https://github.com/amrkmn/nsp-unpacker"
 
 [package]
-name = "nsp-unpacker"
+name = "nxtract"
 version.workspace = true
 edition.workspace = true
 description = "Cross-platform GPUI desktop app to extract RomFS and ExeFS from Nintendo Switch NSP and NUP files."

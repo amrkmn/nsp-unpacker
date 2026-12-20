@@ -1274,7 +1274,7 @@ impl UnpackerApp {
             https://github.com/jakcron/nstool\n\n\
             This application provides a GUI and automation around the separate NSTool executable.\n\
             No endorsement by the NSTool author is implied.\n\n\
-            --- NSP Unpacker license ---\n\n\
+            --- NXtract license ---\n\n\
             {}\n\n\
             --- NSTool-MIT.txt ---\n\n\
             {}\n\n\
@@ -3257,7 +3257,7 @@ fn main() {
 
     gpui_kit::application().with_assets(AppAssets).run(|cx| {
         gpui_kit::init(cx);
-        cx.set_app_identity("nsp-unpacker", APP_NAME);
+        cx.set_app_identity("nxtract", APP_NAME);
         load_embedded_fonts(cx);
 
         let bounds = Bounds::centered(None, size(px(960.0), px(860.0)), cx);
@@ -3267,7 +3267,7 @@ fn main() {
                 window_min_size: Some(size(px(720.0), px(620.0))),
                 window_decorations: Some(WindowDecorations::Client),
                 window_background: WindowBackgroundAppearance::Transparent,
-                app_id: Some("nsp-unpacker".to_string()),
+                app_id: Some("nxtract".to_string()),
                 ..TitleBar::window_options()
             },
             cx,

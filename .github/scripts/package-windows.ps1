@@ -6,7 +6,7 @@ param(
 
 $ErrorActionPreference = "Stop"
 
-$name = "nsp-unpacker-$Tag-$Target"
+$name = "nxtract-$Tag-$Target"
 $dest = "dist/$name"
 
 if (Test-Path $dest) {

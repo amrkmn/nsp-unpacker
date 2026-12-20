@@ -5,7 +5,7 @@ TAG="${1:?usage: package-unix.sh <tag> <target> <bin-name>}"
 TARGET="${2:?usage: package-unix.sh <tag> <target> <bin-name>}"
 BIN_NAME="${3:?usage: package-unix.sh <tag> <target> <bin-name>}"
 
-NAME="nsp-unpacker-${TAG}-${TARGET}"
+NAME="nxtract-${TAG}-${TARGET}"
 
 rm -rf "dist/${NAME}"
 mkdir -p "dist/${NAME}/licenses"

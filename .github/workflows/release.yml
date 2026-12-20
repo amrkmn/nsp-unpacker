@@ -22,15 +22,15 @@ jobs:
         include:
           - os: ubuntu-latest
             target: linux-x86_64
-            bin: nsp-unpacker
+            bin: nxtract
             ext: tar.gz
           - os: macos-latest
             target: macos-arm64
-            bin: nsp-unpacker
+            bin: nxtract
             ext: tar.gz
           - os: windows-latest
             target: windows-x86_64
-            bin: nsp-unpacker.exe
+            bin: nxtract.exe
             ext: zip
 
     steps:
@@ -65,7 +65,7 @@ jobs:
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
         with:
-          shared-key: "nsp-unpacker"
+          shared-key: "nxtract"
           cache-on-failure: true
 
       - name: Run unit tests

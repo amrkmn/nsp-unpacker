@@ -18,6 +18,8 @@ const DIR_RECORD_SIZE: usize = 0x18;
 const FILE_RECORD_SIZE: usize = 0x50;
 const NO_DIR_INDEX: u32 = 0xFFFF_FFFF;
 const MAX_DIR_DEPTH: usize = 128;
+const MAX_TOC_SIZE: u64 = 256 * 1024 * 1024;
+const MAX_META_SIZE: u32 = 16 * 1024 * 1024;
 const IO_CHUNK_SIZE: usize = 256 * 1024;
 
 const PKG_FLAG_STANDALONE_UPDATE: u8 = 0x01;
@@ -192,11 +194,16 @@ impl NupContainer {
                 "Invalid NUP blob_offset: 0x{blob_offset:X} (must be 16-byte aligned and <= file_size)."
             ));
         }
-        if toc_offset < SUPERBLOCK_MIN_SIZE as u64 || toc_offset > blob_offset {
+        if toc_offset < header_size as u64 || toc_offset > blob_offset {
             return Err(format!("Invalid NUP toc_offset: 0x{toc_offset:X}"));
         }
         if toc_size < TOC_HEADER_SIZE as u64 || toc_size > blob_offset - toc_offset {
             return Err(format!("Invalid NUP toc_size: 0x{toc_size:X}"));
+        }
+        if toc_size > MAX_TOC_SIZE {
+            return Err(format!(
+                "NUP toc_size (0x{toc_size:X}) exceeds maximum allowed size."
+            ));
         }
         if sb_package_count == 0 {
             return Err("Invalid NUP: package_count must be greater than 0.".to_string());
@@ -327,6 +334,11 @@ impl NupContainer {
             }
 
             let metadata = if meta_size > 0 {
+                if meta_size > MAX_META_SIZE {
+                    return Err(format!(
+                        "Package {i} metadata size (0x{meta_size:X}) exceeds maximum allowed size."
+                    ));
+                }
                 if meta_offset < blob_offset
                     || meta_offset > file_size
                     || (meta_size as u64) > file_size - meta_offset
@@ -477,10 +489,11 @@ impl NupContainer {
             children,
         };
 
-        // Validate directory trees (cycles, depth <= 128, safe component names)
+        // Validate directory trees (cycles, DAGs, depth <= 128, safe & unique component names)
         for pkg in &container.packages {
             let mut active_path = HashSet::new();
-            container.validate_dir_tree(pkg.root_dir, 0, true, &mut active_path)?;
+            let mut visited = HashSet::new();
+            container.validate_dir_tree(pkg.root_dir, 0, true, &mut active_path, &mut visited)?;
         }
 
         Ok(container)
@@ -504,6 +517,7 @@ impl NupContainer {
         depth: usize,
         is_root: bool,
         active_path: &mut HashSet<u32>,
+        visited: &mut HashSet<u32>,
     ) -> Result<(), String> {
         if depth > MAX_DIR_DEPTH {
             return Err(format!(
@@ -513,6 +527,11 @@ impl NupContainer {
         if !active_path.insert(dir_idx) {
             return Err(format!(
                 "NUP directory cycle detected at directory index {dir_idx}."
+            ));
+        }
+        if !visited.insert(dir_idx) {
+            return Err(format!(
+                "NUP directory index {dir_idx} is referenced multiple times."
             ));
         }
 
@@ -525,14 +544,27 @@ impl NupContainer {
         let start = dir.first_child as usize;
         let end = start + dir.child_count as usize;
         let dir_count = self.dirs.len() as u32;
+        let mut seen_names = HashSet::with_capacity(end - start);
 
         for &child in &self.children[start..end] {
             if child < dir_count {
-                self.validate_dir_tree(child, depth + 1, false, active_path)?;
+                let child_name = self.dirs[child as usize].name.as_str();
+                if !seen_names.insert(child_name) {
+                    return Err(format!(
+                        "Duplicate entry {child_name:?} in directory {dir_idx}."
+                    ));
+                }
+                self.validate_dir_tree(child, depth + 1, false, active_path, visited)?;
             } else {
                 let file_idx = (child - dir_count) as usize;
-                checked_name(&self.files[file_idx].name)
+                let file_name = self.files[file_idx].name.as_str();
+                checked_name(file_name)
                     .map_err(|e| format!("File {file_idx} invalid name: {e}"))?;
+                if !seen_names.insert(file_name) {
+                    return Err(format!(
+                        "Duplicate entry {file_name:?} in directory {dir_idx}."
+                    ));
+                }
             }
         }
 
@@ -673,7 +705,21 @@ where
         cancelled,
         log,
         progress,
-    );
+    )
+    .map(|(completed_files, total_bytes)| {
+        progress(ProgressEvent::determinate(
+            "Complete",
+            completed_files,
+            completed_files,
+            String::new(),
+            0,
+        ));
+        log(format!(
+            "Done. Extracted {completed_files} files ({}) to {}.",
+            format_size(total_bytes),
+            out_dir.display()
+        ));
+    });
 
     if result.is_err() {
         cleanup_output_dir(out_dir, out_existed);
@@ -725,6 +771,8 @@ where
     let mut used_stems = HashSet::new();
 
     let result = (|| -> Result<(), String> {
+        let mut grand_files = 0usize;
+        let mut grand_bytes = 0u64;
         for (idx, archive) in archives.iter().enumerate() {
             if cancelled.load(Ordering::SeqCst) {
                 return Err("Extraction cancelled.".to_string());
@@ -755,7 +803,7 @@ where
                     .map(|s| s.to_string_lossy().into_owned())
                     .unwrap_or_else(|| archive.display().to_string())
             ));
-            extract_nup_into_prepared_dir(
+            let (files_done, bytes_done) = extract_nup_into_prepared_dir(
                 archive,
                 &target,
                 verify_hashes,
@@ -763,7 +811,29 @@ where
                 log,
                 progress,
             )?;
+            grand_files = grand_files.saturating_add(files_done);
+            grand_bytes = grand_bytes.saturating_add(bytes_done);
+            log(format!(
+                "[{}/{}] Extracted {files_done} files ({}) to {}.",
+                idx + 1,
+                archives.len(),
+                format_size(bytes_done),
+                target.display()
+            ));
         }
+        progress(ProgressEvent::determinate(
+            "Complete",
+            grand_files,
+            grand_files,
+            String::new(),
+            0,
+        ));
+        log(format!(
+            "Done. Extracted {grand_files} files ({}) across {} archives to {}.",
+            format_size(grand_bytes),
+            archives.len(),
+            out_dir.display()
+        ));
         Ok(())
     })();
 
@@ -826,7 +896,7 @@ fn extract_nup_into_prepared_dir<L, P>(
     cancelled: &AtomicBool,
     log: &mut L,
     progress: &mut P,
-) -> Result<(), String>
+) -> Result<(usize, u64), String>
 where
     L: FnMut(String),
     P: FnMut(ProgressEvent),
@@ -879,7 +949,11 @@ where
             meta_parts.push(title.clone());
         }
         if let Some(ref dv) = pkg.metadata.display_version {
-            meta_parts.push(format!("v{dv}"));
+            if dv.starts_with('v') || dv.starts_with('V') {
+                meta_parts.push(dv.clone());
+            } else {
+                meta_parts.push(format!("v{dv}"));
+            }
         }
         if let Some(ref pub_name) = pkg.metadata.publisher {
             meta_parts.push(pub_name.clone());
@@ -961,19 +1035,7 @@ where
         )?;
     }
 
-    progress(ProgressEvent::determinate(
-        "Complete",
-        total_files,
-        total_files,
-        String::new(),
-        0,
-    ));
-    log(format!(
-        "Done. Extracted {completed_files} files ({}) to {}.",
-        format_size(total_bytes),
-        out_dir.display()
-    ));
-    Ok(())
+    Ok((completed_files, total_bytes))
 }
 
 #[derive(Default)]
@@ -2101,5 +2163,141 @@ mod tests {
         assert!(err.contains("cancelled"));
         assert!(seen > 0);
         assert!(!out.exists());
+    }
+
+    #[test]
+    fn test_dag_and_duplicate_names_rejected() {
+        let tmp = TempDir::new().unwrap();
+
+        // 1. Duplicate sibling file names in the same directory
+        let dup_bytes = build_nup_bytes(&[TestPkgSpec {
+            title_id: 0x0100_0000_0001_0000,
+            version: 0,
+            kind: 0,
+            flags: 0,
+            title_name: None,
+            display_version: None,
+            root: TestDirSpec {
+                name: String::new(),
+                children: vec![
+                    TestNodeSpec::File {
+                        name: "same.bin".to_string(),
+                        data: b"first".to_vec(),
+                        zstd: false,
+                    },
+                    TestNodeSpec::File {
+                        name: "same.bin".to_string(),
+                        data: b"second".to_vec(),
+                        zstd: false,
+                    },
+                ],
+            },
+        }]);
+        let p_dup = write_nup(&tmp, "dup.nup", &dup_bytes);
+        assert!(NupContainer::open(&p_dup).unwrap_err().contains("Duplicate"));
+
+        // 2. Diamond DAG: root -> [a, b], where both a and b point to the same child dir
+        let mut dag_bytes = build_nup_bytes(&[TestPkgSpec {
+            title_id: 0x0100_0000_0001_0000,
+            version: 0,
+            kind: 0,
+            flags: 0,
+            title_name: None,
+            display_version: None,
+            root: TestDirSpec {
+                name: String::new(),
+                children: vec![
+                    TestNodeSpec::Dir(TestDirSpec {
+                        name: "a".to_string(),
+                        children: vec![TestNodeSpec::Dir(TestDirSpec {
+                            name: "shared".to_string(),
+                            children: vec![],
+                        })],
+                    }),
+                    TestNodeSpec::Dir(TestDirSpec {
+                        name: "b".to_string(),
+                        children: vec![TestNodeSpec::Dir(TestDirSpec {
+                            name: "other".to_string(),
+                            children: vec![],
+                        })],
+                    }),
+                ],
+            },
+        }]);
+        // dirs: 0=root, 1=a, 2=shared, 3=b, 4=other
+        // children: [1, 3, 2, 4] -> mutate children[3] (b's child) from 4 to 2 (shared)
+        let toc_offset = read_u64_le(&dag_bytes, 0x08) as usize;
+        let toc_size = read_u64_le(&dag_bytes, 0x10) as usize;
+        let children_off = toc_offset + TOC_HEADER_SIZE + PACKAGE_RECORD_SIZE + 5 * DIR_RECORD_SIZE;
+        dag_bytes[children_off + 12..children_off + 16].copy_from_slice(&2u32.to_le_bytes());
+        let new_hash: [u8; 32] =
+            Sha256::digest(&dag_bytes[toc_offset..toc_offset + toc_size]).into();
+        dag_bytes[0x18..0x38].copy_from_slice(&new_hash);
+
+        let p_dag = write_nup(&tmp, "dag.nup", &dag_bytes);
+        assert!(
+            NupContainer::open(&p_dag)
+                .unwrap_err()
+                .contains("referenced multiple times")
+        );
+    }
+
+    #[test]
+    fn test_extract_nups_multi_archive_and_completion_event() {
+        let tmp = TempDir::new().unwrap();
+        let make_bytes = |name: &str, content: &[u8]| {
+            build_nup_bytes(&[TestPkgSpec {
+                title_id: 0x0100_0000_0001_0000,
+                version: 0,
+                kind: 0,
+                flags: 0,
+                title_name: None,
+                display_version: None,
+                root: TestDirSpec {
+                    name: String::new(),
+                    children: vec![TestNodeSpec::File {
+                        name: name.to_string(),
+                        data: content.to_vec(),
+                        zstd: false,
+                    }],
+                },
+            }])
+        };
+
+        let dir_a = tmp.path().join("a");
+        let dir_b = tmp.path().join("b");
+        fs::create_dir_all(&dir_a).unwrap();
+        fs::create_dir_all(&dir_b).unwrap();
+        let nup_a = dir_a.join("game.nup");
+        let nup_b = dir_b.join("game.nup");
+        fs::write(&nup_a, make_bytes("one.bin", b"alpha")).unwrap();
+        fs::write(&nup_b, make_bytes("two.bin", b"beta")).unwrap();
+
+        let out_dir = tmp.path().join("out_multi");
+        let cancelled = AtomicBool::new(false);
+        let mut logs = Vec::new();
+        let mut events = Vec::new();
+
+        extract_nups(
+            &[nup_a, nup_b],
+            &out_dir,
+            true,
+            &cancelled,
+            &mut |l| logs.push(l),
+            &mut |e| events.push(e),
+        )
+        .unwrap();
+
+        assert_eq!(fs::read(out_dir.join("game/one.bin")).unwrap(), b"alpha");
+        assert_eq!(fs::read(out_dir.join("game-2/two.bin")).unwrap(), b"beta");
+
+        let complete_events: Vec<_> = events.iter().filter(|e| e.stage == "Complete").collect();
+        assert_eq!(complete_events.len(), 1);
+        assert_eq!(complete_events[0].completed, 2);
+        assert_eq!(complete_events[0].total, Some(2));
+        assert_eq!(
+            logs.iter().filter(|l| l.starts_with("Done.")).count(),
+            1
+        );
     }
 }

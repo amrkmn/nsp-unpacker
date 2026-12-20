@@ -26,8 +26,8 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use nsp_unpacker::config::{AppConfig, ThemePref, load_config, save_config};
-use nsp_unpacker::extractor::{
+use nx_extract::config::{AppConfig, ThemePref, load_config, save_config};
+use nx_extract::extractor::{
     APP_NAME, APP_VERSION, Extractor, InputBatchKind, NSTOOL_CREDIT, ProgressEvent, RealRunner,
     ResumeStatus, check_resumable, classify_inputs, detect_nstool, detect_prod_keys,
     expand_user_path, is_nup_path, parse_nsp_paths,
